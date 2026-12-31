@@ -33,6 +33,8 @@ public:
     // Initialize Stockfish 19 with external NNUE path (e.g., jbroot("/Library/Application Support/ChessDaD/nn-1a298aa575a0.nnue"))
     bool initialize(const std::string& nnuePath);
     bool isInitialized() const;
+    bool hasValidNetwork() const;
+    std::string lastError() const;
 
     // Apply engine options (threads, hash, multiPV, strength/Elo/Skill)
     void applyConfig(const EngineConfig& cfg);

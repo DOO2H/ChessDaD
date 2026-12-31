@@ -4,6 +4,9 @@
 #pragma clang diagnostic ignored "-Warc-unsafe-retained-assign"
 #endif
 #include <objc/runtime.h>
+#ifdef __APPLE__
+#include <objc/message.h>
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -36,9 +39,32 @@ bool relevant(const std::string& n0) {
 bool ownClass(Class c) {
     std::string n=str(class_getName(c));
     if(n.rfind("CD",0)==0) {
-        static const char* own[]={"CDModelReader","CDController","CDOverlay","CDConfig","CDPaths","CDScopeGuard","CDBoardCapture","CDRootListController"};
+        static const char* own[]={"CDModelReader","CDController","CDOverlay","CDConfig","CDPaths","CDScopeGuard","CDBoardCapture","CDRootListController","CDAppDiscovery","CDTargetPicker"};
         for(auto p:own)if(n.rfind(p,0)==0)return true;
     }
+    return false;
+}
+bool unsafeReflectClass(Class c) {
+    if(!c)return true;
+    std::string n=str(class_getName(c));
+    if(n.empty())return true;
+    // Never invoke arbitrary ObjC getters/ivars on Swift-mangled, Unity, Metal, AdSDK, GameKit, or system UI classes.
+    static const char* skip[]={
+        "_Tt","__Swift","Swift.","Unity","MTL","EAGL","CAEAGL","CAMetal",
+        "GAD","FBSDK","FIR","APM","SK","GK","AV","WK","UI","NS","CA","CF","OS_"
+    };
+    for(auto p:skip)if(n.rfind(p,0)==0)return true;
+    return false;
+}
+bool chessRelevantField(const std::string& name) {
+    std::string n=lower(name);
+    static const char* keys[]={
+        "fen","pgn","board","square","piece","move","history","san","turn",
+        "side","color","colour","flipped","reversed","whiteatbottom","orientation",
+        "state","position","model","engine","controller","game","grid","cells",
+        "current","chess","notation","uci","algebraic","type","symbol"
+    };
+    for(auto k:keys)if(contains(n,k))return true;
     return false;
 }
 bool appClass(Class c) {
@@ -167,9 +193,14 @@ id invokeObject(id obj,SEL sel) {
     while(*p&&strchr("rnNoORV",*p))++p;
     if(*p!='@'||p[1]=='?')return nil;
     @try {
+#ifdef __APPLE__
+        // PAC-safe on arm64e: never cast raw IMP from method_getImplementation.
+        id value=((id(*)(id,SEL))objc_msgSend)(obj,sel);
+#else
         IMP imp=method_getImplementation(m);
         if(!imp)return nil;
         id value=((id(*)(id,SEL))imp)(obj,sel);
+#endif
         return value;
     } @catch(NSException *e) { (void)e; return nil; }
 }
@@ -216,9 +247,21 @@ bool readOrientation(id obj,const Field& f,bool& white) {
         if(!m)return false;
         const char *enc=method_getTypeEncoding(m);
         if(!enc||!enc[0])return false;
+        long long value=0;
+#ifdef __APPLE__
+        switch(enc[0]) {
+            case 'c':value=((signed char(*)(id,SEL))objc_msgSend)(obj,sel);break;
+            case 'C':case 'B':value=((unsigned char(*)(id,SEL))objc_msgSend)(obj,sel);break;
+            case 's':value=((short(*)(id,SEL))objc_msgSend)(obj,sel);break;
+            case 'S':value=((unsigned short(*)(id,SEL))objc_msgSend)(obj,sel);break;
+            case 'i':value=((int(*)(id,SEL))objc_msgSend)(obj,sel);break;
+            case 'I':value=((unsigned int(*)(id,SEL))objc_msgSend)(obj,sel);break;
+            case 'l':case 'L':case 'q':case 'Q':value=((long long(*)(id,SEL))objc_msgSend)(obj,sel);break;
+            default:return false;
+        }
+#else
         IMP imp=method_getImplementation(m);
         if(!imp)return false;
-        long long value=0;
         switch(enc[0]) {
             case 'c':value=((signed char(*)(id,SEL))imp)(obj,sel);break;
             case 'C':case 'B':value=((unsigned char(*)(id,SEL))imp)(obj,sel);break;
@@ -229,6 +272,7 @@ bool readOrientation(id obj,const Field& f,bool& white) {
             case 'l':case 'L':case 'q':case 'Q':value=((long long(*)(id,SEL))imp)(obj,sel);break;
             default:return false;
         }
+#endif
         bool v=value!=0;
         white=flip?!v:v;
         return true;
@@ -361,11 +405,16 @@ static NSArray<NSString *> *_discoveredList;
     if([CDAppDiscovery isBlockedBundleID:bid?:@"" executable:exe?:@""])return NO;
 #ifdef __APPLE__
     auto readPlist=^NSDictionary *(NSString *p) {
-        NSData *d=[NSData dataWithContentsOfFile:p];
-        if(!d)return nil;
-        id obj=[NSPropertyListSerialization propertyListWithData:d
-            options:NSPropertyListImmutable format:NULL error:NULL];
-        return [obj isKindOfClass:[NSDictionary class]]?(NSDictionary *)obj:nil;
+        if(!p.length)return nil;
+        @try {
+            BOOL isDir=NO;
+            if(![[NSFileManager defaultManager] fileExistsAtPath:p isDirectory:&isDir]||isDir)return nil;
+            NSData *d=[NSData dataWithContentsOfFile:p];
+            if(!d.length)return nil;
+            id obj=[NSPropertyListSerialization propertyListWithData:d
+                options:NSPropertyListImmutable format:NULL error:NULL];
+            return [obj isKindOfClass:[NSDictionary class]]?(NSDictionary *)obj:nil;
+        } @catch(NSException *e) {(void)e;return nil;}
     };
     NSString *path=jbroot(@"/Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist");
     NSDictionary *filter=readPlist(path);
@@ -396,7 +445,7 @@ static NSArray<NSString *> *_discoveredList;
     for(Class c:allClasses()) {
         if(!c)continue;
         std::string name=str(class_getName(c));
-        if(!relevant(name)||ownClass(c))continue;
+        if(!relevant(name)||ownClass(c)||unsafeReflectClass(c))continue;
         bool isApp=appClass(c);
         if(!isApp)continue;
         auto fs=fieldsOf(c);
@@ -486,7 +535,7 @@ static NSArray<NSString *> *_discoveredList;
                 continue;
             }
             Class c=object_getClass(obj);
-            if(ownClass(c))continue;
+            if(ownClass(c)||unsafeReflectClass(c))continue;
             bool rel=relatedClass(c);
             bool app=false;
             for(Class k=c;k;k=class_getSuperclass(k))if(appClass(k)){app=true;break;}
@@ -496,6 +545,7 @@ static NSArray<NSString *> *_discoveredList;
             }
             auto fs=fieldsOf(c);
             for(const auto& f:fs) {
+                if(!rel&&!chessRelevantField(f.name))continue;
                 bool white=true;
                 if(rel&&readOrientation(obj,f,white)) {
                     result.hasOrientation=true;result.whiteAtBottom=white;

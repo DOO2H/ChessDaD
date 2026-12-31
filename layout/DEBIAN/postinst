@@ -27,6 +27,17 @@ case "$SCRIPT_DIR" in
     fi
     ;;
 esac
+APP_SUPPORT="$JB_PREFIX/Library/Application Support/ChessDaD"
+if [ -d "$APP_SUPPORT" ]; then
+  chmod 0755 "$APP_SUPPORT" 2>/dev/null || true
+  if [ -f "$APP_SUPPORT/nn-1a298aa575a0.nnue" ]; then
+    chmod 0644 "$APP_SUPPORT/nn-1a298aa575a0.nnue" 2>/dev/null || true
+  fi
+fi
+USER_DATA="$JB_PREFIX/var/mobile/Library/ChessDaD"
+mkdir -p "$USER_DATA" 2>/dev/null || true
+chown 501:501 "$USER_DATA" 2>/dev/null || true
+chmod 0755 "$USER_DATA" 2>/dev/null || true
 HELPER="$JB_PREFIX/usr/libexec/chessdad-helper"
 if [ -x "$HELPER" ]; then
   chown 0:0 "$HELPER"

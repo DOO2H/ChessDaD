@@ -261,6 +261,7 @@ using namespace chessdad;
 @property (nonatomic, strong) UILabel *explainHeaderLabel;
 @property (nonatomic, strong) UILabel *explainBodyLabel;
 @property (nonatomic, assign) BOOL explainCollapsed;
+@property (nonatomic, assign) BOOL menuDismissing;
 @property (nonatomic, strong) UIView *blunderBanner;
 @property (nonatomic, strong) UILabel *blunderLabel;
 @property (nonatomic, strong) UILabel *toastLabel;
@@ -314,8 +315,11 @@ using namespace chessdad;
         if ([self.menuCard pointInside:p withEvent:event]) {
             return [self.menuCard hitTest:p withEvent:event];
         }
-        // Tap outside menu closes it
-        [self toggleMenu:nil];
+        // Tap outside menu closes it once per touch sequence
+        if (!self.menuDismissing) {
+            self.menuDismissing = YES;
+            [self toggleMenu:nil];
+        }
         return nil;
     }
     if (!self.floatingButton.hidden) {
@@ -624,6 +628,7 @@ using namespace chessdad;
         [self syncMenuFromConfig:self.currentConfig];
         self.menuCard.alpha = 0.0;
         self.menuCard.transform = CGAffineTransformMakeScale(0.92, 0.92);
+        self.menuDismissing = NO;
         self.menuCard.hidden = NO;
         [UIView animateWithDuration:0.2 animations:^{
             self.menuCard.alpha = 1.0;
@@ -636,6 +641,7 @@ using namespace chessdad;
             self.floatingButton.alpha = 0.48;
         } completion:^(BOOL finished) {
             self.menuCard.hidden = YES;
+            self.menuDismissing = NO;
         }];
     }
 }

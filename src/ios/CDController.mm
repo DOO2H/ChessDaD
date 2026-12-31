@@ -37,6 +37,8 @@ using namespace chessdad;
     int                               _lastHoveredToSq;
     std::atomic<bool>                 _hasValidBoard;
     std::atomic<bool>                 _engineReady;
+    std::atomic<bool>                 _engineInitAttempted;
+    std::atomic<bool>                 _engineErrorShown;
     std::atomic<bool>                 _visionBusy;
     std::atomic<bool>                 _forceCalibration;
     std::atomic<bool>                 _resync;
@@ -55,6 +57,7 @@ using namespace chessdad;
 @property (nonatomic, assign) BOOL started;
 @property (nonatomic, assign) BOOL capturePending;
 @property (nonatomic, assign) NSTimeInterval lastLayerTriggerTime;
+@property (nonatomic, copy) NSString *engineErrorMessage;
 @end
 
 namespace {
@@ -224,21 +227,45 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     [self loadCalibration];
 
     // Initialize Stockfish 19 + full NNUE off the main thread
-    dispatch_async(self.engineQueue, ^{
-        self->_engine = std::make_unique<StockfishWrapper>();
-        NSString *nnue = [CDPaths nnueNetworkPath];
-        bool ready=self->_engine->initialize(nnue.UTF8String);
-        self->_engineReady.store(ready);
-        if(ready)dispatch_async(self.visionQueue, ^{
-            if(self->_hasValidBoard.load()&&!self->_suspended.load())[self triggerAnalysisForCurrentBoard];
-        });
-    });
+    [self initializeEngineAsync];
 
     // Attach passthrough overlay window on main thread
     dispatch_async(dispatch_get_main_queue(), ^{
         [self attachOverlayWindow];
         [self registerDarwinNotifications];
         [self startHeartbeatTimer];
+    });
+}
+
+- (void)initializeEngineAsync {
+    dispatch_async(self.engineQueue, ^{
+        if (self->_engineReady.load() && self->_engine && self->_engine->isInitialized()) return;
+        self->_engine = std::make_unique<StockfishWrapper>();
+        NSString *nnue = [CDPaths resolvedNNUEPath];
+        bool ready = self->_engine->initialize(nnue ? nnue.UTF8String : "");
+        self->_engineReady.store(ready);
+        self->_engineInitAttempted.store(true);
+        if (ready) {
+            self.engineErrorMessage = nil;
+            dispatch_async(self.visionQueue, ^{
+                if (self->_hasValidBoard.load() && !self->_suspended.load()) {
+                    [self triggerAnalysisForCurrentBoard];
+                }
+            });
+        } else {
+            std::string err = self->_engine ? self->_engine->lastError() : "Engine init failed";
+            NSString *msg = [NSString stringWithUTF8String:err.c_str()] ?: @"NNUE load failed";
+            self.engineErrorMessage = msg;
+            NSLog(@"[ChessDaD] Stockfish init failed gracefully (no crash): %@", msg);
+            if ([CDConfig sharedConfig].enabled && !self->_engineErrorShown.exchange(true)) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    BOOL ar = ([CDConfig sharedConfig].language == 0);
+                    [self.overlay showStatusToast:ar
+                        ? @"تعذر تحميل ملف NNUE — راجع تثبيت ChessDaD"
+                        : @"NNUE file unreadable — check ChessDaD install"];
+                });
+            }
+        }
     });
 }
 
@@ -255,8 +282,14 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 - (void)registerDarwinNotifications {
     int token1 = 0;
     notify_register_dispatch("com.doo2h.chessdad/prefsChanged", &token1, dispatch_get_main_queue(), ^(int t) {
-        [[CDConfig sharedConfig] reload];
-        [self.overlay applyConfig:[CDConfig sharedConfig]];
+        CDConfig *cfg = [CDConfig sharedConfig];
+        if (CFAbsoluteTimeGetCurrent() - cfg.lastLocalSaveTime < 0.4) return;
+        [cfg reload];
+        [self.overlay applyConfig:cfg];
+        if (cfg.enabled) {
+            self->_suspended.store(false);
+            if (!self->_engineReady.load()) [self initializeEngineAsync];
+        }
         [self performCaptureCycle];
     });
     int token2 = 0;
@@ -465,7 +498,12 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     CDCollectView(host,host,views,uiTexts,0);
     NSMutableArray *roots=[controllers mutableCopy];
     [roots addObjectsFromArray:views];
-    ModelReadResult model=[self.modelReader readFromRoots:roots];
+    ModelReadResult model;
+    @try {
+        model=[self.modelReader readFromRoots:roots];
+    } @catch(NSException *e) {
+        NSLog(@"[ChessDaD] ModelReader caught exception: %@", e);
+    }
 
     TrackerInput input;
     for(const auto& c:model.candidates) {
@@ -742,8 +780,22 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 #pragma mark - CDOverlayActionDelegate
 
 - (void)overlayDidChangeConfig:(CDConfig *)config {
+    if (!config.enabled) {
+        [self suspendAnalysis];
+        return;
+    }
+    _suspended.store(false);
+    if (!_engineReady.load()) {
+        _engineErrorShown.store(false);
+        [self initializeEngineAsync];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self performCaptureCycle];
+    });
     dispatch_async(self.visionQueue, ^{
-        [self triggerAnalysisForCurrentBoard];
+        if (self->_hasValidBoard.load()) {
+            [self triggerAnalysisForCurrentBoard];
+        }
     });
 }
 

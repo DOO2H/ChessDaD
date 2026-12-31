@@ -3,6 +3,11 @@
 #include <notify.h>
 
 static NSString *const kCDPrefsChangedNotification = @"com.doo2h.chessdad/prefsChanged";
+static NSString *const kCDLocalDefaultsKey = @"com.doo2h.chessdad.localPrefs";
+
+@interface CDConfig ()
+@property (nonatomic, assign, readwrite) NSTimeInterval lastLocalSaveTime;
+@end
 
 @implementation CDConfig
 
@@ -47,13 +52,70 @@ static NSString *const kCDPrefsChangedNotification = @"com.doo2h.chessdad/prefsC
     self.floatingButtonY      = -1.0;
 }
 
+static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
+    if (!path.length) return nil;
+    @try {
+        BOOL isDir = NO;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:path isDirectory:&isDir] || isDir) return nil;
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) return nil;
+        id obj = [NSPropertyListSerialization propertyListWithData:data
+                                                           options:NSPropertyListImmutable
+                                                            format:NULL
+                                                             error:NULL];
+        if (![obj isKindOfClass:[NSDictionary class]]) return nil;
+        NSDictionary *dict = (NSDictionary *)obj;
+        if (!dict.count) return nil;
+        if (mtimeOut) {
+            NSTimeInterval ts = 0;
+            id mod = dict[@"_modifiedAt"];
+            if ([mod isKindOfClass:[NSNumber class]]) {
+                ts = [mod doubleValue];
+            } else {
+                NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+                NSDate *d = attrs[NSFileModificationDate];
+                if ([d isKindOfClass:[NSDate class]]) ts = d.timeIntervalSince1970;
+            }
+            *mtimeOut = ts;
+        }
+        return dict;
+    } @catch (NSException *e) {
+        (void)e;
+        return nil;
+    }
+}
+
 - (NSDictionary *)loadDict {
-    NSString *primary = [CDPaths prefsPlistPath];
-    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:primary];
-    if (d.count > 0) return d;
-    NSString *mirror = [CDPaths sharedPrefsMirrorPath];
-    d = [NSDictionary dictionaryWithContentsOfFile:mirror];
-    return d ?: @{};
+    NSDictionary *best = nil;
+    NSTimeInterval bestTime = -1.0;
+
+    NSArray<NSString *> *paths = @[
+        [CDPaths prefsPlistPath],
+        [CDPaths userDataPrefsPath],
+        [CDPaths sharedPrefsMirrorPath],
+    ];
+    for (NSString *path in paths) {
+        NSTimeInterval ts = 0;
+        NSDictionary *d = CDReadPlistSafe(path, &ts);
+        if (d.count > 0 && (!best || ts > bestTime)) {
+            best = d;
+            bestTime = ts;
+        }
+    }
+
+    // In-app sandbox-writable fallback (used when the host app's sandbox denies writing to jbroot prefs)
+    id localObj = [[NSUserDefaults standardUserDefaults] objectForKey:kCDLocalDefaultsKey];
+    if ([localObj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *local = (NSDictionary *)localObj;
+        id mod = local[@"_modifiedAt"];
+        NSTimeInterval ts = [mod isKindOfClass:[NSNumber class]] ? [mod doubleValue] : 0;
+        if (local.count > 0 && (!best || ts > bestTime)) {
+            best = local;
+            bestTime = ts;
+        }
+    }
+    return best ?: @{};
 }
 
 - (void)reload {
@@ -83,7 +145,9 @@ static NSString *const kCDPrefsChangedNotification = @"com.doo2h.chessdad/prefsC
 }
 
 - (void)save {
+    NSTimeInterval nowEpoch = [[NSDate date] timeIntervalSince1970];
     NSDictionary *d = @{
+        @"_modifiedAt": @(nowEpoch),
         @"enabled": @(self.enabled),
         @"language": @(self.language),
         @"preset": @(self.preset),
@@ -107,19 +171,33 @@ static NSString *const kCDPrefsChangedNotification = @"com.doo2h.chessdad/prefsC
         @"floatingButtonY": @(self.floatingButtonY),
     };
 
+    self.lastLocalSaveTime = CFAbsoluteTimeGetCurrent();
+
+    // Always persist to the app's own sandbox container first so in-app toggles never revert.
+    [[NSUserDefaults standardUserDefaults] setObject:d forKey:kCDLocalDefaultsKey];
+
     NSData *plistData = [NSPropertyListSerialization dataWithPropertyList:d
                                                                    format:NSPropertyListBinaryFormat_v1_0
                                                                   options:0
                                                                     error:nil];
     if (!plistData) return;
 
-    NSArray<NSString *> *targets = @[[CDPaths prefsPlistPath], [CDPaths sharedPrefsMirrorPath]];
+    BOOL wroteShared = NO;
+    NSArray<NSString *> *targets = @[
+        [CDPaths prefsPlistPath],
+        [CDPaths userDataPrefsPath],
+        [CDPaths sharedPrefsMirrorPath],
+    ];
     for (NSString *path in targets) {
         NSString *dir = [path stringByDeletingLastPathComponent];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        [plistData writeToFile:path atomically:YES];
+        if ([plistData writeToFile:path atomically:YES]) {
+            wroteShared = YES;
+        }
     }
-    notify_post(kCDPrefsChangedNotification.UTF8String);
+    if (wroteShared) {
+        notify_post(kCDPrefsChangedNotification.UTF8String);
+    }
 }
 
 - (chessdad::EngineConfig)toEngineConfigApplyingThermalCap:(BOOL)applyThermalCap {

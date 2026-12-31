@@ -55,6 +55,7 @@ typedef NS_ENUM(NSInteger, CDThemeStyle) {
 @property (nonatomic, assign) BOOL diagnosticsEnabled;
 @property (nonatomic, assign) CGFloat floatingButtonX;
 @property (nonatomic, assign) CGFloat floatingButtonY;
+@property (nonatomic, assign, readonly) NSTimeInterval lastLocalSaveTime;
 
 + (instancetype)sharedConfig;
 - (void)reload;

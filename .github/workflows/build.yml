@@ -12,22 +12,35 @@ concurrency:
 
 jobs:
   build-ios:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build dependencies (dpkg, ldid)
+      - name: Install Ubuntu build dependencies
         run: |
-          brew install dpkg ldid
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot rsync curl perl zip git libxml2 xz-utils libtinfo6
 
-      - name: Install roothide/theos & iOS 16.5 SDK
+      - name: Cache roothide/theos, Linux iOS Toolchain, and iOS 16.5 SDK
+        id: cache-theos
+        uses: actions/cache@v4
+        with:
+          path: /opt/theos
+          key: ubuntu2404-roothide-theos-ios165-v1
+
+      - name: Install roothide/theos, Linux iOS toolchain, and iOS 16.5 SDK
+        if: steps.cache-theos.outputs.cache-hit != 'true'
         run: |
-          git clone --recursive https://github.com/roothide/theos.git /tmp/theos
-          mkdir -p /tmp/theos/sdks
+          sudo mkdir -p /opt/theos
+          sudo chown -R $(whoami) /opt/theos
+          git clone --recursive https://github.com/roothide/theos.git /opt/theos
+          mkdir -p /opt/theos/toolchain /opt/theos/sdks
+          curl -fSL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz | tar -xJf - -C /opt/theos/toolchain/
           curl -fSL -o /tmp/iPhoneOS16.5.sdk.tar.xz https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
-          tar -xf /tmp/iPhoneOS16.5.sdk.tar.xz -C /tmp/theos/sdks
+          tar -xf /tmp/iPhoneOS16.5.sdk.tar.xz -C /opt/theos/sdks
           rm -f /tmp/iPhoneOS16.5.sdk.tar.xz
+          ls -la /opt/theos/toolchain/linux/iphone/bin/clang++ /opt/theos/sdks
 
       - name: Fetch Stockfish 19 (sf_19) & Verify Full NNUE Network
         run: |
@@ -36,14 +49,16 @@ jobs:
           mkdir -p "layout/Library/Application Support/ChessDaD"
           curl -fSL -o "layout/Library/Application Support/ChessDaD/nn-1a298aa575a0.nnue" \
             "https://data.stockfishchess.org/nn/nn-1a298aa575a0.nnue"
-          echo "1a298aa575a085434d29027978dc36867fe9c5bcea9376654b7a8eba1e52dfc2  layout/Library/Application Support/ChessDaD/nn-1a298aa575a0.nnue" | shasum -a 256 -c -
+          echo "1a298aa575a085434d29027978dc36867fe9c5bcea9376654b7a8eba1e52dfc2  layout/Library/Application Support/ChessDaD/nn-1a298aa575a0.nnue" | sha256sum -c -
 
       - name: Build Stockfish 19 Static Library for iOS (arm64 + arm64e, NEON + DotProd)
         run: |
           set -e
-          SDK_PATH="/tmp/theos/sdks/iPhoneOS16.5.sdk"
-          CXX_BIN="$(xcrun --sdk iphoneos --find clang++)"
-          AR_BIN="$(xcrun --sdk iphoneos --find ar)"
+          TOOLCHAIN_BIN="/opt/theos/toolchain/linux/iphone/bin"
+          SDK_PATH="/opt/theos/sdks/iPhoneOS16.5.sdk"
+          CXX_BIN="$TOOLCHAIN_BIN/clang++"
+          AR_BIN="$TOOLCHAIN_BIN/llvm-ar"
+          LIPO_BIN="$TOOLCHAIN_BIN/llvm-lipo"
           SF_SRC="third_party/stockfish/src"
           OUT_DIR="third_party/stockfish/build-ios"
           mkdir -p "$OUT_DIR/arm64/nnue/features" "$OUT_DIR/arm64/syzygy" \
@@ -53,12 +68,13 @@ jobs:
 
           for ARCH in arm64 arm64e; do
             echo "==> Compiling Stockfish 19 ($ARCH)..."
+            TARGET_TRIPLE="${ARCH}-apple-ios15.0"
             SIMD_FLAGS="-DUSE_NEON=8"
             if [ "$ARCH" = "arm64e" ]; then
               SIMD_FLAGS="-DUSE_NEON=8 -DUSE_NEON_DOTPROD"
             fi
             for f in $SF_FILES; do
-              "$CXX_BIN" -arch "$ARCH" -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 \
+              "$CXX_BIN" -target "$TARGET_TRIPLE" -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 \
                 -std=c++17 -O3 -DNDEBUG -DIS_64BIT $SIMD_FLAGS \
                 -DNNUE_EMBEDDING_OFF -fno-exceptions -fPIC \
                 -I"$SF_SRC" -c "$SF_SRC/$f" -o "$OUT_DIR/$ARCH/$f.o" &
@@ -67,13 +83,12 @@ jobs:
             "$AR_BIN" rcs "$OUT_DIR/libstockfish-$ARCH.a" $(for f in $SF_FILES; do echo "$OUT_DIR/$ARCH/$f.o"; done)
           done
 
-          lipo -create "$OUT_DIR/libstockfish-arm64.a" "$OUT_DIR/libstockfish-arm64e.a" -output "$OUT_DIR/libstockfish.a"
-          lipo -info "$OUT_DIR/libstockfish.a"
+          "$LIPO_BIN" -create "$OUT_DIR/libstockfish-arm64.a" "$OUT_DIR/libstockfish-arm64e.a" -output "$OUT_DIR/libstockfish.a"
           ls -lh "$OUT_DIR/libstockfish.a"
 
       - name: Build roothide (iphoneos-arm64e) & rootless (iphoneos-arm64) .deb packages
         env:
-          THEOS: /tmp/theos
+          THEOS: /opt/theos
         run: |
           set -e
           mkdir -p dist

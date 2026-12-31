@@ -2,6 +2,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import "CDScopeGuard.h"
 #import "CDController.h"
+#import "CDModelReader.h"
 
 static BOOL gChessDaDAllowed = NO;
 
@@ -59,7 +60,7 @@ static BOOL gChessDaDAllowed = NO;
 
 %ctor {
     // Hard-block known online chess apps & system processes even if filter plist is manually edited
-    if ([CDScopeGuard isCurrentProcessBlocked]) {
+    if ([CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication]) {
         gChessDaDAllowed = NO;
         return;
     }

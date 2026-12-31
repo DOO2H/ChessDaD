@@ -42,6 +42,7 @@ static NSString *const kCDPrefsChangedNotification = @"com.doo2h.chessdad/prefsC
     self.theme                = CDThemeStyleMidnight;
     self.panelPosition        = 0;
     self.whiteAtBottom        = YES;
+    self.diagnosticsEnabled   = NO;
     self.floatingButtonX      = -1.0; // auto-place
     self.floatingButtonY      = -1.0;
 }
@@ -75,6 +76,7 @@ static NSString *const kCDPrefsChangedNotification = @"com.doo2h.chessdad/prefsC
     if (d[@"arrowStyle"])           self.arrowStyle           = (CDArrowStyle)[d[@"arrowStyle"] integerValue];
     if (d[@"theme"])                self.theme                = (CDThemeStyle)[d[@"theme"] integerValue];
     if (d[@"panelPosition"])        self.panelPosition        = [d[@"panelPosition"] integerValue];
+    if (d[@"diagnosticsEnabled"])   self.diagnosticsEnabled   = [d[@"diagnosticsEnabled"] boolValue];
     if (d[@"whiteAtBottom"])        self.whiteAtBottom        = [d[@"whiteAtBottom"] boolValue];
     if (d[@"floatingButtonX"])      self.floatingButtonX      = [d[@"floatingButtonX"] doubleValue];
     if (d[@"floatingButtonY"])      self.floatingButtonY      = [d[@"floatingButtonY"] doubleValue];
@@ -100,6 +102,7 @@ static NSString *const kCDPrefsChangedNotification = @"com.doo2h.chessdad/prefsC
         @"theme": @(self.theme),
         @"panelPosition": @(self.panelPosition),
         @"whiteAtBottom": @(self.whiteAtBottom),
+        @"diagnosticsEnabled": @(self.diagnosticsEnabled),
         @"floatingButtonX": @(self.floatingButtonX),
         @"floatingButtonY": @(self.floatingButtonY),
     };

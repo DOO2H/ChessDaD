@@ -53,6 +53,8 @@ struct RecognitionOutput {
     std::array<Piece, 64> squares{};
     float                 avgConfidence = 0.0f;
     int                   lowConfidenceCount = 0;
+    std::array<float, 64> squareScores{};
+    std::array<float, 64> squareMargins{};
     bool                  ok = false;
 };
 

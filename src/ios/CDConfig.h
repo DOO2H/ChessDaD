@@ -52,6 +52,7 @@ typedef NS_ENUM(NSInteger, CDThemeStyle) {
 @property (nonatomic, assign) CDThemeStyle theme;
 @property (nonatomic, assign) NSInteger panelPosition; // 0 = Top, 1 = Bottom
 @property (nonatomic, assign) BOOL whiteAtBottom;
+@property (nonatomic, assign) BOOL diagnosticsEnabled;
 @property (nonatomic, assign) CGFloat floatingButtonX;
 @property (nonatomic, assign) CGFloat floatingButtonY;
 

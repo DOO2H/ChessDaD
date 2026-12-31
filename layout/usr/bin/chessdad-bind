@@ -11,6 +11,15 @@ APP_SUPPORT="$JB_PREFIX/Library/Application Support/ChessDaD"
 
 mkdir -p "$APP_SUPPORT"
 chmod 0755 "$APP_SUPPORT" 2>/dev/null || true
+# Writable storage for calibration, preferences and optional diagnostics.
+USER_DATA="$JB_PREFIX/var/mobile/Library/ChessDaD"
+mkdir -p "$USER_DATA/diag"
+chown mobile:mobile "$USER_DATA" "$USER_DATA/diag" 2>/dev/null || chown 501:501 "$USER_DATA" "$USER_DATA/diag" 2>/dev/null || true
+chmod 0755 "$USER_DATA" "$USER_DATA/diag" 2>/dev/null || true
+
+# Preference directory: allow the mobile user to share settings between the app and Settings.
+chown mobile:mobile "$APP_SUPPORT" 2>/dev/null || chown 501:501 "$APP_SUPPORT" 2>/dev/null || true
+
 chmod 0644 "$APP_SUPPORT"/*.nnue 2>/dev/null || true
 
 FOUND_BID=""

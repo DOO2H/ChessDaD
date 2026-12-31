@@ -29,8 +29,12 @@
                        [[NSCharacterSet alphanumericCharacterSet] invertedSet]]
                       componentsJoinedByString:@"_"];
     if (!safe.length) safe = @"default";
-    NSString *rel = [NSString stringWithFormat:@"/Library/Application Support/ChessDaD/cal_%@.dat", safe];
+    NSString *rel = [NSString stringWithFormat:@"/var/mobile/Library/ChessDaD/cal_%@.dat", safe];
     return [self jbRootPath:rel];
+}
+
++ (NSString *)diagnosticsDir {
+    return [self jbRootPath:@"/var/mobile/Library/ChessDaD/diag/"];
 }
 
 @end

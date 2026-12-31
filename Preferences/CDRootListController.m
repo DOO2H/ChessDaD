@@ -55,8 +55,7 @@ static NSString *CDSharedMirrorPath(void) {
 - (void)triggerRecalibrate:(PSSpecifier *)specifier {
     notify_post("com.doo2h.chessdad/recalibrate");
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"ChessDaD"
-                                                                message:@"تم إرسال طلب إعادة المعايرة إلى ChessAIRumble.
-Recalibration signal sent to ChessAIRumble."
+                                                                message:@"تم إرسال طلب إعادة المعايرة إلى ChessAIRumble.\nRecalibration signal sent to ChessAIRumble."
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];

@@ -96,6 +96,45 @@ SquarePatch synthesizeOppositeBg(const SquarePatch& srcWithPiece, const SquarePa
     return out;
 }
 
+using PatchRGB=std::array<float,3>;
+PatchRGB patchCornerColour(const SquarePatch& p) {
+    PatchRGB out{};
+    constexpr int D=SquarePatch::kDim;
+    for(int c=0;c<3;++c) {
+        std::array<float,16> v{};int n=0;
+        for(int y:{0,1,D-2,D-1})for(int x:{0,1,D-2,D-1})v[n++]=p.rgb[(y*D+x)*3+c];
+        std::nth_element(v.begin(),v.begin()+8,v.end());
+        out[c]=v[8];
+    }
+    return out;
+}
+float patchColourDistance(const PatchRGB& a,const PatchRGB& b) {
+    return (std::fabs(a[0]-b[0])+std::fabs(a[1]-b[1])+std::fabs(a[2]-b[2]))/3.f;
+}
+// Flat empty squares must retain the learned board colour or a conventional
+// translucent move/check highlight. An unrelated flat overlay is not an empty square.
+bool plausibleEmptyColour(const SquarePatch& obs,const SquarePatch& expected) {
+    PatchRGB o=patchCornerColour(obs), e=patchCornerColour(expected);
+    if(patchColourDistance(o,e)<=.10f)return true;
+    const PatchRGB highlights[]={
+        {1.f,1.f,.20f},{.90f,.82f,.27f},{1.f,.80f,.10f},
+        {.61f,.78f,0.f},{.40f,.75f,.30f},{.20f,.80f,.35f},
+        {1.f,.55f,.10f},{1.f,.15f,.15f},{.20f,.50f,1.f},
+        {.10f,.70f,1.f}
+    };
+    for(const auto& h:highlights) {
+        float num=0,den=0;
+        for(int c=0;c<3;++c){num+=(o[c]-e[c])*(h[c]-e[c]);den+=(h[c]-e[c])*(h[c]-e[c]);}
+        if(den<1e-6f)continue;
+        float alpha=num/den;
+        if(alpha<0||alpha>.70f)continue;
+        PatchRGB mixed{};
+        for(int c=0;c<3;++c)mixed[c]=e[c]+alpha*(h[c]-e[c]);
+        if(patchColourDistance(o,mixed)<.055f)return true;
+    }
+    return false;
+}
+
 } // namespace
 
 BoardRect BoardRecognizer::detectBoardRect(const RGBImage& img) {
@@ -335,6 +374,7 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
 
             // Empty square fast check via gradient energy + RGB similarity
             float bestScore = -1e9f;
+            float secondScore = -1e9f;
             int bestPiece = 0;
 
             for (int pi = 0; pi < 13; ++pi) {
@@ -361,14 +401,24 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                 }
 
                 if (score > bestScore) {
+                    secondScore = bestScore;
                     bestScore = score;
                     bestPiece = pi;
+                } else if (score > secondScore) {
+                    secondScore = score;
                 }
             }
 
             out.squares[sq] = static_cast<Piece>(bestPiece);
+            out.squareMargins[sq] = bestScore - secondScore;
+            bool uncertain = bestScore < 0.58f || bestScore - secondScore < 0.012f;
+            if (bestPiece == 0 && !plausibleEmptyColour(obs, cal.templates[0][sc])) {
+                uncertain = true;
+                bestScore = std::min(bestScore, 0.30f);
+            }
             confSum += std::clamp(bestScore, 0.0f, 1.0f);
-            if (bestScore < 0.55f) out.lowConfidenceCount++;
+            out.squareScores[sq] = bestScore;
+            if (uncertain) out.lowConfidenceCount++;
         }
     }
 

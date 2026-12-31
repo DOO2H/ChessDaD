@@ -36,7 +36,7 @@ jobs:
           sudo chown -R $(whoami) /opt/theos
           git clone --recursive https://github.com/roothide/theos.git /opt/theos
           mkdir -p /opt/theos/toolchain /opt/theos/sdks
-          curl -fSL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz | tar -xJf - -C /opt/theos/toolchain/
+          curl -fSL https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz | tar -xJf - -C /opt/theos/toolchain/
           curl -fSL -o /tmp/iPhoneOS16.5.sdk.tar.xz https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
           tar -xf /tmp/iPhoneOS16.5.sdk.tar.xz -C /opt/theos/sdks
           rm -f /tmp/iPhoneOS16.5.sdk.tar.xz
@@ -71,15 +71,20 @@ jobs:
             TARGET_TRIPLE="${ARCH}-apple-ios15.0"
             SIMD_FLAGS="-DUSE_NEON=8"
             if [ "$ARCH" = "arm64e" ]; then
-              SIMD_FLAGS="-DUSE_NEON=8"
+              SIMD_FLAGS="-DUSE_NEON=8 -DUSE_NEON_DOTPROD -march=armv8.2-a+dotprod"
             fi
+            rm -f "/tmp/chessdad-build-failed-$ARCH"
             for f in $SF_FILES; do
-              "$CXX_BIN" -target "$TARGET_TRIPLE" -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 \
+              { "$CXX_BIN" -target "$TARGET_TRIPLE" -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 \
                 -std=c++17 -O3 -DNDEBUG -DIS_64BIT $SIMD_FLAGS \
                 -DNNUE_EMBEDDING_OFF -fno-exceptions -fPIC \
-                -I"$SF_SRC" -c "$SF_SRC/$f" -o "$OUT_DIR/$ARCH/$f.o" &
+                -I"$SF_SRC" -c "$SF_SRC/$f" -o "$OUT_DIR/$ARCH/$f.o"; } || touch "/tmp/chessdad-build-failed-$ARCH" &
             done
             wait
+            if [ -f "/tmp/chessdad-build-failed-$ARCH" ]; then
+              echo "Stockfish compilation failed for $ARCH" >&2
+              exit 1
+            fi
             "$AR_BIN" rcs "$OUT_DIR/libstockfish-$ARCH.a" $(for f in $SF_FILES; do echo "$OUT_DIR/$ARCH/$f.o"; done)
           done
 

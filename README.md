@@ -39,13 +39,18 @@
 
 ---
 
-## 🎯 One-Time Calibration / المعايرة (مرة واحدة)
+## 🎯 Automatic Calibration / المعايرة التلقائية
 
-1. Open **ChessAIRumble** and start a new game against the AI (standard starting position).
-2. Tap the floating **♞** button → tap **معايرة / Calibrate** (and choose **White / Black** if needed).
-3. ChessDaD learns all 12 piece templates + empty light/dark squares (synthesizing opposite-color templates automatically) and saves them under `jbroot("/Library/Application Support/ChessDaD/")`.
+1. Open **ChessAIRumble** and start a new game against the AI, showing the standard starting position.
+2. ChessDaD detects the board corners and square size from the live window at the beginning of each new game, learns the current theme and piece set, and detects whether the board is flipped. It first tries to read an accessible board model from the app and falls back to screen recognition.
+3. The SAN move strip can cross-check the position or reconstruct it when a complete history is available. If the reading is uncertain, ChessDaD hides the arrows.
+4. You can request calibration again from the floating **♞** button → **معايرة / Calibrate**. Calibration is saved under `jbroot("/var/mobile/Library/ChessDaD/")`.
 
----
+**العربية:** تحدد الأداة حدود الرقعة وحجم المربعات تلقائياً عند بداية كل مباراة جديدة، وتتعلم شكل القطع واتجاه الرقعة. إذا لم تكن القراءة موثوقة، تخفي الأسهم.
+
+### Diagnostics / التشخيص
+
+Enable **Settings → ChessDaD → Save Diagnostics** to save the discovered class/property list (classes.txt) and one board image (board.png) locally in `jbroot("/var/mobile/Library/ChessDaD/diag/")`. Turn the option off and on to save another report. These files are not uploaded.
 
 ## 🧪 Automated Verification Results (Linux Core Suite + Stockfish 19 Full NNUE)
 
@@ -60,6 +65,21 @@
 | **Unit Tests** (Fork, Pin, Skewer, Discovered Attack, Hanging Save, Blunder Classifier, MultiPV Parser, Elo, 2-ply Turn Diff) | **102 / 102 Passed (100%)** |
 
 ---
+
+### Additional Regression Tests
+
+These tests ran on Linux x86-64. Synthetic tests use rendered images; the additional real-screenshot test uses two screenshots supplied from ChessAIRumble.
+
+| Test | Result |
+|---|---|
+| Real ChessAIRumble screenshots (original start and midgame) | Both boards detected exactly; **64/64 squares** and white at the bottom on each |
+| Real screenshots resized, JPEG-recompressed, and rearranged into flipped orientation | **18/18** images passed |
+| Real-image tracking, model conflicts, refusal and SAN parsing | **13/13** checks passed |
+| Adaptive calibration across five themes and both orientations | **10/10** starting positions; **40/40** later positions (**2560/2560** squares) |
+| Low-confidence and occluded synthetic images | **5/5** refused |
+| Objective-C model reader with mock classes | **14/14** checks passed |
+
+See the tests directory for the test programs. The two original screenshots are in tests/real.
 
 ## 📄 License
 Stockfish 19 is licensed under GPLv3. ChessDaD is open-source under GPLv3.

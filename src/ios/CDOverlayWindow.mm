@@ -128,7 +128,6 @@ using namespace chessdad;
     if (pt == PieceType::Knight) {
         // L-shaped path: travel the 2-square leg first, then the 1-square leg
         int df = squareFile(mv.to) - squareFile(mv.from);
-        int dr = squareRank(mv.to) - squareRank(mv.from);
         int elbowSq = (abs(df) == 2) ? makeSquare(squareFile(mv.to), squareRank(mv.from))
                                      : makeSquare(squareFile(mv.from), squareRank(mv.to));
         CGPoint pElbow = [self centerForSquare:elbowSq];

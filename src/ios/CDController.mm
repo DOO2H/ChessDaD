@@ -4,21 +4,28 @@
 #import "CDConfig.h"
 #import "CDBoardCapture.h"
 #import "CDOverlayWindow.h"
+#import "CDModelReader.h"
+#import <Vision/Vision.h>
 
 #include "../core/CDChessEngineCore.hpp"
 #include "../core/CDBoardRecognizer.hpp"
+#include "../core/CDPositionTracker.hpp"
 #include "../core/CDExplainer.hpp"
 #include "../core/CDStockfishWrapper.hpp"
 
 #include <notify.h>
 #include <atomic>
 #include <memory>
+#include <algorithm>
+#include <sstream>
+#include <sys/stat.h>
+#include <cmath>
 
 using namespace chessdad;
 
 @interface CDController () <CDOverlayActionDelegate> {
     std::unique_ptr<StockfishWrapper> _engine;
-    CalibrationData                   _calibration;
+    PositionTracker                   _tracker;
     ChessBoard                        _currentBoard;
     std::optional<ChessBoard>         _boardBeforeOpp;
     std::optional<Move>               _lastOppMove;
@@ -28,8 +35,19 @@ using namespace chessdad;
     std::atomic<uint64_t>             _analysisSeq;
     int                               _selectedFromSq;
     int                               _lastHoveredToSq;
-    BOOL                              _hasValidBoard;
+    std::atomic<bool>                 _hasValidBoard;
+    std::atomic<bool>                 _engineReady;
+    std::atomic<bool>                 _visionBusy;
+    std::atomic<bool>                 _forceCalibration;
+    std::atomic<bool>                 _resync;
+    std::atomic<uint64_t>             _scopeEpoch;
+    std::atomic<bool>                 _suspended;
+    std::atomic<bool>                 _refreshDisplay;
+    RGBImage                          _lastOCRImage;
+    MoveList                          _cachedOCR;
+    NSTimeInterval                    _lastOCRTime;
 }
+@property (nonatomic, strong) CDModelReader *modelReader;
 @property (nonatomic, strong) CDOverlayWindow *overlay;
 @property (nonatomic, strong) dispatch_queue_t visionQueue;
 @property (nonatomic, strong) dispatch_queue_t engineQueue;
@@ -38,6 +56,132 @@ using namespace chessdad;
 @property (nonatomic, assign) BOOL capturePending;
 @property (nonatomic, assign) NSTimeInterval lastLayerTriggerTime;
 @end
+
+namespace {
+CGImageRef CDCreateImage(const RGBImage& im, CGRect crop) {
+    if(!im.valid())return nullptr;
+    int x=std::clamp((int)floor(crop.origin.x),0,im.width-1);
+    int y=std::clamp((int)floor(crop.origin.y),0,im.height-1);
+    int w=std::clamp((int)ceil(crop.size.width),1,im.width-x);
+    int h=std::clamp((int)ceil(crop.size.height),1,im.height-y);
+    std::vector<uint8_t> rgba((size_t)w*h*4);
+    for(int row=0;row<h;++row)for(int col=0;col<w;++col) {
+        size_t a=((size_t)(y+row)*im.width+x+col)*im.channels;
+        size_t b=((size_t)row*w+col)*4;
+        rgba[b]=im.data[a];rgba[b+1]=im.data[a+1];rgba[b+2]=im.data[a+2];rgba[b+3]=255;
+    }
+    CFDataRef data=CFDataCreate(kCFAllocatorDefault,rgba.data(),rgba.size());
+    if(!data)return nullptr;
+    CGDataProviderRef provider=CGDataProviderCreateWithCFData(data);
+    CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
+    CGImageRef image=CGImageCreate(w,h,8,32,w*4,cs,
+        kCGBitmapByteOrderDefault|kCGImageAlphaNoneSkipLast,provider,nullptr,false,kCGRenderingIntentDefault);
+    CGColorSpaceRelease(cs);
+    CGDataProviderRelease(provider);
+    CFRelease(data);
+    return image;
+}
+
+std::string CDString(NSString *s){return s.UTF8String?std::string(s.UTF8String):std::string();}
+
+bool CDMoveFragment(NSString *text) {
+    if(!text.length||text.length>3000)return false;
+    bool allowed=true;
+    std::string str=CDString(text);
+    for(unsigned char c:str) {
+        if(c>=128)continue; // bidirectional marks; parser removes known ones
+        std::string chars="KQRBNOabcdefghx0123456789.=+-#!? \n\t";
+        if(chars.find((char)c)==std::string::npos){allowed=false;break;}
+    }
+    return allowed;
+}
+
+struct CDText {
+    std::string text;
+    double x,y,width,height;
+};
+
+std::vector<MoveList> CDParseTexts(std::vector<CDText> texts) {
+    std::vector<MoveList> out;
+    auto add=[&](const std::string& t) {
+        auto m=ChessMoveList::parse(t);
+        if(!m.valid)return;
+        for(const auto& old:out) {
+            if(old.entries.size()!=m.entries.size())continue;
+            bool same=true;
+            for(size_t i=0;i<m.entries.size();++i)
+                if(old.entries[i].san!=m.entries[i].san||old.entries[i].number!=m.entries[i].number||
+                   old.entries[i].black!=m.entries[i].black){same=false;break;}
+            if(same)return;
+        }
+        out.push_back(m);
+    };
+    for(const auto& t:texts)add(t.text);
+    std::sort(texts.begin(),texts.end(),[](const CDText& a,const CDText& b){return a.y<b.y;});
+    std::vector<bool> used(texts.size(),false);
+    for(size_t i=0;i<texts.size();++i) {
+        if(used[i])continue;
+        std::vector<CDText> row;
+        for(size_t j=i;j<texts.size();++j) {
+            if(!used[j]&&std::fabs((texts[j].y+texts[j].height/2)-(texts[i].y+texts[i].height/2))
+               <std::max(8.0,std::max(texts[i].height,texts[j].height)*.65)) {
+                used[j]=true;row.push_back(texts[j]);
+            }
+        }
+        std::sort(row.begin(),row.end(),[](const CDText& a,const CDText& b){return a.x<b.x;});
+        std::string all,filtered;
+        for(const auto& t:row) {
+            if(!all.empty())all+=' ';
+            all+=t.text;
+            NSString *ns=[NSString stringWithUTF8String:t.text.c_str()];
+            if(CDMoveFragment(ns)) {
+                if(!filtered.empty())filtered+=' ';
+                filtered+=t.text;
+            }
+        }
+        add(all);
+        if(filtered!=all)add(filtered);
+    }
+    return out;
+}
+
+void CDAddRoot(NSMutableArray *roots,id obj) {
+    if(obj&&roots.count<500&&![roots containsObject:obj])[roots addObject:obj];
+}
+void CDCollectView(UIView *view,UIWindow *window,NSMutableArray *roots,NSMutableArray *texts,int depth) {
+    if(!view||depth>18||roots.count>=450)return;
+    if([NSStringFromClass(view.class) hasPrefix:@"CDOverlay"])return;
+    if(view.hidden||view.alpha<.05)return;
+    CDAddRoot(roots,view);
+    CGRect frame=[view convertRect:view.bounds toView:window];
+    NSString *text=nil;
+    if([view isKindOfClass:[UILabel class]])text=((UILabel *)view).text;
+    else if([view isKindOfClass:[UITextView class]])text=((UITextView *)view).text;
+    else if([view isKindOfClass:[UITextField class]])text=((UITextField *)view).text;
+    if(!text.length)text=view.accessibilityLabel;
+    if(text.length&&text.length<=10000) {
+        [texts addObject:@{@"text":text,@"frame":[NSValue valueWithCGRect:frame]}];
+    }
+    // Custom views can expose accessibility elements without subviews.
+    for(id element in view.accessibilityElements) {
+        if(![element respondsToSelector:@selector(accessibilityLabel)])continue;
+        NSString *label=[element accessibilityLabel];
+        if(!label.length||label.length>10000)continue;
+        CGRect screen=[element accessibilityFrame];
+        CGRect f=[window convertRect:screen fromWindow:nil];
+        [texts addObject:@{@"text":label,@"frame":[NSValue valueWithCGRect:f]}];
+    }
+    for(UIView *sub in view.subviews)CDCollectView(sub,window,roots,texts,depth+1);
+    if(![view isKindOfClass:[UIView class]])return;
+}
+void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
+    if(!vc||depth>12||roots.count>=500)return;
+    if([roots containsObject:vc])return;
+    CDAddRoot(roots,vc);
+    for(UIViewController *child in vc.childViewControllers)CDCollectController(child,roots,depth+1);
+    if(vc.presentedViewController)CDCollectController(vc.presentedViewController,roots,depth+1);
+}
+}
 
 @implementation CDController
 
@@ -58,14 +202,22 @@ using namespace chessdad;
         _analysisSeq.store(0);
         _selectedFromSq = -1;
         _lastHoveredToSq = -1;
-        _hasValidBoard = NO;
+        _hasValidBoard.store(false);
+        _engineReady.store(false);
+        _visionBusy.store(false);
+        _forceCalibration.store(false);
+        _resync.store(false);
+        _scopeEpoch.store(0);
+        _suspended.store(false);
+        _refreshDisplay.store(false);
+        _modelReader = [[CDModelReader alloc] init];
     }
     return self;
 }
 
 - (void)startIfAllowed {
     if (self.started) return;
-    if ([CDScopeGuard isCurrentProcessBlocked]) return;
+    if ([CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication]) return;
     self.started = YES;
 
     // Load saved calibration for this bundle
@@ -75,7 +227,11 @@ using namespace chessdad;
     dispatch_async(self.engineQueue, ^{
         self->_engine = std::make_unique<StockfishWrapper>();
         NSString *nnue = [CDPaths nnueNetworkPath];
-        self->_engine->initialize(nnue.UTF8String);
+        bool ready=self->_engine->initialize(nnue.UTF8String);
+        self->_engineReady.store(ready);
+        if(ready)dispatch_async(self.visionQueue, ^{
+            if(self->_hasValidBoard.load()&&!self->_suspended.load())[self triggerAnalysisForCurrentBoard];
+        });
     });
 
     // Attach passthrough overlay window on main thread
@@ -101,7 +257,7 @@ using namespace chessdad;
     notify_register_dispatch("com.doo2h.chessdad/prefsChanged", &token1, dispatch_get_main_queue(), ^(int t) {
         [[CDConfig sharedConfig] reload];
         [self.overlay applyConfig:[CDConfig sharedConfig]];
-        [self triggerAnalysisForCurrentBoard];
+        [self performCaptureCycle];
     });
     int token2 = 0;
     notify_register_dispatch("com.doo2h.chessdad/recalibrate", &token2, dispatch_get_main_queue(), ^(int t) {
@@ -125,8 +281,12 @@ using namespace chessdad;
     NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"default";
     NSString *path = [CDPaths calibrationPathForBundle:bid];
     NSString *blob = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if(!blob.length) {
+        NSString *legacy=[[CDPaths appSupportDir] stringByAppendingPathComponent:path.lastPathComponent];
+        blob=[NSString stringWithContentsOfFile:legacy encoding:NSUTF8StringEncoding error:nil];
+    }
     if (blob.length > 0) {
-        _calibration.deserialize(blob.UTF8String);
+        _tracker.calibration.deserialize(blob.UTF8String);
     }
 }
 
@@ -135,7 +295,7 @@ using namespace chessdad;
     NSString *path = [CDPaths calibrationPathForBundle:bid];
     NSString *dir = [path stringByDeletingLastPathComponent];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    std::string blob = _calibration.serialize();
+    std::string blob = _tracker.calibration.serialize();
     NSString *str = [NSString stringWithUTF8String:blob.c_str()];
     [str writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
@@ -159,10 +319,117 @@ using namespace chessdad;
     });
 }
 
+- (void)suspendAnalysis {
+    if(!_suspended.exchange(true)) {
+        ++_scopeEpoch;
+    }
+    ++_analysisSeq;
+    _hasValidBoard.store(false);
+    _refreshDisplay.store(true);
+    if(_engineReady.load())_engine->stop();
+    [self.overlay clearBoardOverlay];
+}
+
+- (MoveList)recognizeMoveStrip:(const RGBImage&)snap rect:(BoardRect)rect {
+    if(!rect.valid()||rect.y<12)return {};
+    // ChessAIRumble places its SAN strip at the top of the screen, above the speech bubbles.
+    int height=std::min(rect.y,std::max(80,(int)std::lround(rect.size*.22)));
+    BoardRect area{0,0,std::min(snap.width,height)};
+    float diff=1.f;
+    if(_lastOCRImage.valid()&&_lastOCRImage.width==snap.width&&_lastOCRImage.height==snap.height)
+        diff=BoardRecognizer::boardDiffScore(_lastOCRImage,snap,area);
+    NSTimeInterval now=CACurrentMediaTime();
+    if(_lastOCRImage.valid()&&diff<.008f)return _cachedOCR;
+    if(_lastOCRTime>0&&now-_lastOCRTime<.8)return {};
+    _lastOCRTime=now;
+    _lastOCRImage=snap;
+    _cachedOCR={};
+
+    CGImageRef cg=CDCreateImage(snap,CGRectMake(0,0,snap.width,height));
+    if(!cg)return {};
+    VNRecognizeTextRequest *request=[[VNRecognizeTextRequest alloc] initWithCompletionHandler:nil];
+    request.recognitionLevel=VNRequestTextRecognitionLevelAccurate;
+    request.usesLanguageCorrection=NO;
+    request.recognitionLanguages=@[@"en-US"];
+    VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:cg options:@{}];
+    NSError *error=nil;
+    BOOL ok=[handler performRequests:@[request] error:&error];
+    CGImageRelease(cg);
+    if(!ok)return {};
+
+    std::vector<CDText> texts;
+    std::vector<CDText> words;
+    for(VNRecognizedTextObservation *obs in request.results) {
+        VNRecognizedText *candidate=[[obs topCandidates:1] firstObject];
+        if(!candidate||candidate.confidence<.5f)continue;
+        CGRect bb=obs.boundingBox;
+        texts.push_back({CDString(candidate.string),bb.origin.x*snap.width,
+                         (1.0-bb.origin.y-bb.size.height)*height,
+                         bb.size.width*snap.width,bb.size.height*height});
+        // OCR may return the logical string in a different order from the visual RTL strip.
+        // Word boxes recover the order actually displayed.
+        NSString *string=candidate.string;
+        NSRegularExpression *regex=[NSRegularExpression regularExpressionWithPattern:@"\\S+" options:0 error:nil];
+        for(NSTextCheckingResult *match in [regex matchesInString:string options:0 range:NSMakeRange(0,string.length)]) {
+            VNRectangleObservation *box=[candidate boundingBoxForRange:match.range error:nil];
+            if(!box)continue;
+            CGRect wb=box.boundingBox;
+            words.push_back({CDString([string substringWithRange:match.range]),wb.origin.x*snap.width,
+                             (1.0-wb.origin.y-wb.size.height)*height,
+                             wb.size.width*snap.width,wb.size.height*height});
+        }
+    }
+    auto parsed=CDParseTexts(texts);
+    if(parsed.empty())parsed=CDParseTexts(words);
+    if(!parsed.empty())_cachedOCR=parsed.front();
+    return _cachedOCR;
+}
+
+- (void)writeDiagnostics:(NSString *)report image:(const RGBImage&)snap rect:(BoardRect)rect
+                 result:(const TrackerResult&)result board:(const ChessBoard&)board {
+    NSString *dir=[CDPaths diagnosticsDir];
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *marker=[dir stringByAppendingPathComponent:@".captured"];
+    if([fm fileExistsAtPath:marker])return;
+    if(![fm createDirectoryAtPath:dir withIntermediateDirectories:YES
+                       attributes:@{NSFilePosixPermissions:@0755} error:nil]) {
+        NSLog(@"[ChessDaD] Cannot create diagnostics directory %@",dir);
+        return;
+    }
+    NSMutableString *text=[NSMutableString stringWithString:report?:@""];
+    [text appendFormat:@"\nCapture size: %d x %d\nBoard: x=%d y=%d size=%d\nSource: %s\nOrientation: %@\n",
+        snap.width,snap.height,rect.x,rect.y,rect.size,result.source.c_str(),
+        result.whiteAtBottom?@"white at bottom":@"black at bottom"];
+    if(result.accepted)[text appendFormat:@"FEN: %s\n",board.toFEN().c_str()];
+    else [text appendFormat:@"Reading refused: %s\n",result.reason.c_str()];
+
+    CGRect crop=rect.valid()?CGRectMake(rect.x,rect.y,rect.size,rect.size):CGRectMake(0,0,snap.width,snap.height);
+    CGImageRef cg=CDCreateImage(snap,crop);
+    if(!cg)return;
+    NSData *png=UIImagePNGRepresentation([UIImage imageWithCGImage:cg]);
+    CGImageRelease(cg);
+    NSString *imagePath=[dir stringByAppendingPathComponent:@"board.png"];
+    NSString *listPath=[dir stringByAppendingPathComponent:@"classes.txt"];
+    BOOL wroteText=[text writeToFile:listPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    BOOL wroteImage=png&&[png writeToFile:imagePath atomically:YES];
+    if(wroteText&&wroteImage) {
+        chmod(listPath.fileSystemRepresentation,0644);
+        chmod(imagePath.fileSystemRepresentation,0644);
+        [@"1" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSLog(@"[ChessDaD] Diagnostics saved to %@",dir);
+    } else NSLog(@"[ChessDaD] Failed to write diagnostics to %@",dir);
+}
+
 - (void)performCaptureCycle {
+    if(!self.started)return;
     CDConfig *cfg = [CDConfig sharedConfig];
+    if(!cfg.diagnosticsEnabled) {
+        NSString *marker=[[CDPaths diagnosticsDir] stringByAppendingPathComponent:@".captured"];
+        if([NSFileManager.defaultManager fileExistsAtPath:marker])
+            [NSFileManager.defaultManager removeItemAtPath:marker error:nil];
+    }
     if (!cfg.enabled) {
-        [self.overlay clearBoardOverlay];
+        [self suspendAnalysis];
         return;
     }
     UIWindow *host = [CDBoardCapture findHostGameWindow];
@@ -170,99 +437,167 @@ using namespace chessdad;
     if (!self.overlay) [self attachOverlayWindow];
 
     // Hard scope check: pause automatically if an in-app online/PvP screen is visible
-    if ([CDScopeGuard isOnlinePvPModeVisibleInWindow:host]) {
+    if ([CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication] ||
+        [CDScopeGuard isOnlinePvPModeVisibleInWindow:host]) {
+        [self suspendAnalysis];
+        return;
+    }
+    _suspended.store(false);
+    if(_visionBusy.exchange(true))return;
+
+    CGRect viewBoardFrame = [CDBoardCapture findBoardFrameInViewHierarchy:host];
+    RGBImage snap = [CDBoardCapture captureWindowRGB:host];
+    if (!snap.valid()) {
+        _visionBusy.store(false);
+        ++_analysisSeq;
+        _hasValidBoard.store(false);
         [self.overlay clearBoardOverlay];
         return;
     }
 
-    CGRect viewBoardFrame = [CDBoardCapture findBoardFrameInViewHierarchy:host];
-    RGBImage snap = [CDBoardCapture captureWindowRGB:host];
-    if (!snap.valid()) return;
+    // Read the application's live model first, always on the main UI thread.
+    NSMutableArray *controllers=[NSMutableArray array];
+    CDCollectController(host.rootViewController,controllers,0);
+    CDAddRoot(controllers,UIApplication.sharedApplication.delegate);
+    CDAddRoot(controllers,host.windowScene.delegate);
+    NSMutableArray *views=[NSMutableArray array];
+    NSMutableArray *uiTexts=[NSMutableArray array];
+    CDCollectView(host,host,views,uiTexts,0);
+    NSMutableArray *roots=[controllers mutableCopy];
+    [roots addObjectsFromArray:views];
+    ModelReadResult model=[self.modelReader readFromRoots:roots];
+
+    TrackerInput input;
+    for(const auto& c:model.candidates) {
+        TrackerInput::Item item;
+        item.board=c.board;item.alternate=c.alternateSquares;
+        item.hasAlternate=c.hasAlternate;item.fullFEN=c.fullFEN;item.priority=c.priority;
+        input.items.push_back(item);
+    }
+    input.moves=model.moveLists;
+    input.hasOrientation=model.hasOrientation;
+    input.whiteAtBottom=model.whiteAtBottom;
+
+    NSString *diagnosticReport=nil;
+    if(cfg.diagnosticsEnabled) {
+        NSString *marker=[[CDPaths diagnosticsDir] stringByAppendingPathComponent:@".captured"];
+        if(![NSFileManager.defaultManager fileExistsAtPath:marker])
+            diagnosticReport=[self.modelReader discoveryReport];
+    }
+    uint64_t epoch=_scopeEpoch.load();
 
     dispatch_async(self.visionQueue, ^{
-        BoardRect rect;
-        if (!CGRectIsEmpty(viewBoardFrame) && viewBoardFrame.size.width >= 120.0) {
-            rect.x = (int)round(viewBoardFrame.origin.x);
-            rect.y = (int)round(viewBoardFrame.origin.y);
-            rect.size = (int)round(MIN(viewBoardFrame.size.width, viewBoardFrame.size.height));
-        } else {
-            rect = BoardRecognizer::detectBoardRect(snap);
+        if(self->_scopeEpoch.load()!=epoch||self->_suspended.load()) {
+            self->_visionBusy.store(false);
+            return;
         }
-        if (!rect.valid()) return;
+        BoardRect hint;
+        if (!CGRectIsEmpty(viewBoardFrame) && viewBoardFrame.size.width >= 120.0) {
+            hint.x=(int)round(viewBoardFrame.origin.x);
+            hint.y=(int)round(viewBoardFrame.origin.y);
+            hint.size=(int)round(MIN(viewBoardFrame.size.width,viewBoardFrame.size.height));
+        }
 
-        self->_lastBoardRect = rect;
+        TrackerInput combined=input;
+        // Secondary source: SAN text above the board, from UIKit or offline Vision OCR.
+        std::vector<CDText> texts;
+        CGFloat upper=viewBoardFrame.size.width>0&&viewBoardFrame.origin.y>0
+            ? viewBoardFrame.origin.y : snap.height*.30;
+        if(self->_tracker.lastRect.valid())upper=self->_tracker.lastRect.y;
+        for(NSDictionary *entry in uiTexts) {
+            CGRect f=[entry[@"frame"] CGRectValue];
+            if(CGRectGetMidY(f)<upper)
+                texts.push_back({CDString(entry[@"text"]),f.origin.x,f.origin.y,f.size.width,f.size.height});
+        }
+        auto parsed=CDParseTexts(texts);
+        // Prefer the longest visible history.
+        std::sort(parsed.begin(),parsed.end(),[](const MoveList& a,const MoveList& b){
+            return a.entries.size()>b.entries.size();
+        });
+        if(!parsed.empty())combined.moves.push_back(parsed.front());
+        else {
+            BoardRect area=self->_tracker.lastRect.valid()?self->_tracker.lastRect:hint;
+            if(area.valid()) {
+                MoveList ocr=[self recognizeMoveStrip:snap rect:area];
+                if(ocr.valid)combined.moves.push_back(ocr);
+            }
+        }
+        // The first frame may not have a view-hierarchy hint.
+        if(combined.moves.empty()&&!self->_tracker.lastRect.valid()&&!hint.valid()) {
+            BoardRect detected=AdaptiveVision::detect(snap);
+            MoveList ocr=[self recognizeMoveStrip:snap rect:detected];
+            if(ocr.valid)combined.moves.push_back(ocr);
+        }
+
+        if(self->_resync.exchange(false))self->_tracker.requestResync();
+        bool force=self->_forceCalibration.exchange(false);
+        TrackerResult result=self->_tracker.process(snap,hint,combined,force);
+
+        if(result.recalibrated)[self saveCalibration];
+        if(diagnosticReport)[self writeDiagnostics:diagnosticReport image:snap rect:result.rect
+                                            result:result board:self->_tracker.board];
+
+        if(self->_scopeEpoch.load()!=epoch||self->_suspended.load()) {
+            self->_visionBusy.store(false);
+            return;
+        }
+        if(!result.accepted) {
+            ++self->_analysisSeq;
+            self->_hasValidBoard.store(false);
+            if(self->_engineReady.load())self->_engine->stop();
+            uint64_t seq=self->_analysisSeq.load();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if(self->_analysisSeq.load()==seq)[self.overlay clearBoardOverlay];
+                if(force) {
+                    BOOL ar=cfg.language==0;
+                    [self.overlay showStatusToast:ar?@"ابدأ مباراة جديدة لمعايرة الرقعة":@"Show the starting position to calibrate"];
+                }
+            });
+            self->_visionBusy.store(false);
+            return;
+        }
+
+        self->_currentBoard=self->_tracker.board;
+        self->_hasValidBoard.store(true);
+        BoardRect rect=result.rect;
+        BOOL white=result.whiteAtBottom;
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.overlay.boardFrame = CGRectMake(rect.x, rect.y, rect.size, rect.size);
+            self.overlay.boardFrame=CGRectMake(rect.x,rect.y,rect.size,rect.size);
+            CDConfig *live=[CDConfig sharedConfig];
+            if(live.whiteAtBottom!=white) {
+                live.whiteAtBottom=white;
+                [self.overlay applyConfig:live];
+            }
+            if(force) {
+                BOOL ar=live.language==0;
+                [self.overlay showStatusToast:ar?@"تمت المعايرة بنجاح ✓":@"Calibration saved ✓"];
+            }
         });
 
-        // Skip recognition if frame hasn't meaningfully changed
-        if (self->_lastSnapshot.valid() && self->_hasValidBoard) {
-            float diff = BoardRecognizer::boardDiffScore(self->_lastSnapshot, snap, rect);
-            if (diff < 0.010f) return;
-        }
-        self->_lastSnapshot = snap;
-
-        if (!self->_calibration.calibrated) {
-            // Auto-calibrate silently if board looks like start position on first run
-            self->_calibration = BoardRecognizer::calibrateFromStartPosition(snap, rect, cfg.whiteAtBottom);
-            if (self->_calibration.calibrated) {
-                [self saveCalibration];
-                self->_currentBoard = ChessBoard::startPosition();
-                self->_hasValidBoard = YES;
-                [self triggerAnalysisForCurrentBoard];
+        if(result.newGame) {
+            self->_boardBeforeOpp.reset();
+            self->_lastOppMove.reset();
+            if(self->_engineReady.load()) {
+                self->_engine->stop();
+                dispatch_async(self.engineQueue, ^{ if(self->_engine)self->_engine->newGame(); });
             }
-            return;
-        }
-
-        self->_calibration.whiteAtBottom = cfg.whiteAtBottom;
-        RecognitionOutput rec = BoardRecognizer::recognizeBoard(snap, rect, self->_calibration);
-        if (!rec.ok) return;
-
-        // Check if board was reset to starting position
-        ChessBoard startPos = ChessBoard::startPosition();
-        int startMatch = 0;
-        for (int sq = 0; sq < 64; ++sq) {
-            if (rec.squares[sq] == startPos.squares[sq]) startMatch++;
-        }
-        if (startMatch >= 63) {
-            if (!self->_hasValidBoard || self->_currentBoard.fullmove > 1 || self->_currentBoard.sideToMove != Color::White) {
-                self->_currentBoard = startPos;
-                self->_boardBeforeOpp.reset();
-                self->_lastOppMove.reset();
-                self->_hasValidBoard = YES;
-                if (self->_engine) self->_engine->newGame();
-                [self triggerAnalysisForCurrentBoard];
-            }
-            return;
-        }
-
-        // Automatic turn detection via 1-ply / 2-ply legal move diff!
-        auto diffMatch = self->_currentBoard.inferMovesFromObservedGrid(rec.squares, 62);
-        if (!diffMatch.moves.empty()) {
-            ChessBoard prev = self->_currentBoard;
-            Move lastMv{};
-            for (const auto& m : diffMatch.moves) {
-                prev = self->_currentBoard;
-                self->_currentBoard = self->_currentBoard.applyMove(m);
-                lastMv = m;
-            }
-
-            // Post-move blunder check if the user just moved and missed a warning
-            Color userColor = cfg.whiteAtBottom ? Color::White : Color::Black;
-            if (prev.sideToMove == userColor && cfg.blunderSensitivity != CDBlunderSensitivityOff && !self->_lastAnalysis.lines.empty()) {
-                [self checkPostMoveBlunder:prev playedMove:lastMv];
+            dispatch_async(dispatch_get_main_queue(), ^{[self.overlay hideBlunderWarning];});
+        } else if(!result.moves.empty()) {
+            ChessBoard prev=result.previous;
+            for(size_t i=0;i+1<result.moves.size();++i)prev=prev.applyMove(result.moves[i]);
+            Move last=result.moves.back();
+            Color userColor=white?Color::White:Color::Black;
+            if(prev.sideToMove==userColor&&cfg.blunderSensitivity!=CDBlunderSensitivityOff&&!self->_lastAnalysis.lines.empty()) {
+                [self checkPostMoveBlunder:prev playedMove:last];
             } else {
-                // Opponent just moved -> store for threat explanation & clear old blunder banner
-                self->_boardBeforeOpp = prev;
-                self->_lastOppMove = lastMv;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [self.overlay hideBlunderWarning];
-                });
+                self->_boardBeforeOpp=prev;
+                self->_lastOppMove=last;
+                dispatch_async(dispatch_get_main_queue(), ^{[self.overlay hideBlunderWarning];});
             }
-
-            self->_hasValidBoard = YES;
-            [self triggerAnalysisForCurrentBoard];
         }
+        bool refresh=self->_refreshDisplay.exchange(false);
+        if(result.changed||force||refresh)[self triggerAnalysisForCurrentBoard];
+        self->_visionBusy.store(false);
     });
 }
 
@@ -270,7 +605,8 @@ using namespace chessdad;
 
 - (void)triggerAnalysisForCurrentBoard {
     CDConfig *cfg = [CDConfig sharedConfig];
-    if (!cfg.enabled || !self->_engine || !self->_engine->isInitialized()) return;
+    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load() ||
+        !_engineReady.load() || !self->_engine || !self->_engine->isInitialized()) return;
 
     uint64_t seq = ++_analysisSeq;
     ChessBoard boardSnap = _currentBoard;
@@ -286,6 +622,7 @@ using namespace chessdad;
             if (self->_analysisSeq.load() != seq) return;
             MoveExplanation exp = MoveExplainer::explainMove(boardSnap, prog, oppBefore, oppMove);
             dispatch_async(dispatch_get_main_queue(), ^{
+                if(self->_analysisSeq.load()!=seq||!self->_hasValidBoard.load())return;
                 [self.overlay updateAnalysis:prog board:boardSnap explanation:exp config:cfg];
             });
         });
@@ -294,6 +631,7 @@ using namespace chessdad;
         self->_lastAnalysis = res;
         MoveExplanation finalExp = MoveExplainer::explainMove(boardSnap, res, oppBefore, oppMove);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if(self->_analysisSeq.load()!=seq||!self->_hasValidBoard.load())return;
             [self.overlay updateAnalysis:res board:boardSnap explanation:finalExp config:cfg];
         });
     });
@@ -303,6 +641,7 @@ using namespace chessdad;
 
 - (void)handleTouchBeganAtPoint:(CGPoint)pt {
     CDConfig *cfg = [CDConfig sharedConfig];
+    if (!_hasValidBoard.load()) { _selectedFromSq=-1; return; }
     if (!self.started || !cfg.enabled || CGRectIsEmpty(self.overlay.boardFrame)) return;
 
     int sq = [CDBoardCapture squareForPoint:pt inBoardFrame:self.overlay.boardFrame whiteAtBottom:cfg.whiteAtBottom];
@@ -403,45 +742,30 @@ using namespace chessdad;
 #pragma mark - CDOverlayActionDelegate
 
 - (void)overlayDidChangeConfig:(CDConfig *)config {
-    [self triggerAnalysisForCurrentBoard];
-}
-
-- (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom {
-    _calibration.whiteAtBottom = whiteAtBottom;
-    [self saveCalibration];
-    [self triggerAnalysisForCurrentBoard];
-}
-
-- (void)overlayDidRequestCalibrate {
-    UIWindow *host = [CDBoardCapture findHostGameWindow];
-    if (!host) return;
-    CDConfig *cfg = [CDConfig sharedConfig];
-    CGRect vFrame = [CDBoardCapture findBoardFrameInViewHierarchy:host];
-    RGBImage snap = [CDBoardCapture captureWindowRGB:host];
     dispatch_async(self.visionQueue, ^{
-        BoardRect rect = (!CGRectIsEmpty(vFrame) && vFrame.size.width >= 120.0)
-            ? BoardRect{(int)round(vFrame.origin.x), (int)round(vFrame.origin.y), (int)round(MIN(vFrame.size.width, vFrame.size.height))}
-            : BoardRecognizer::detectBoardRect(snap);
-        if (!rect.valid()) return;
-        self->_calibration = BoardRecognizer::calibrateFromStartPosition(snap, rect, cfg.whiteAtBottom);
-        if (self->_calibration.calibrated) {
-            [self saveCalibration];
-            self->_currentBoard = ChessBoard::startPosition();
-            self->_hasValidBoard = YES;
-            if (self->_engine) self->_engine->newGame();
-            dispatch_async(dispatch_get_main_queue(), ^{
-                BOOL ar = (cfg.language == 0);
-                [self.overlay showStatusToast:ar ? @"تمت المعايرة بنجاح ✓" : @"Calibration saved ✓"];
-            });
-            [self triggerAnalysisForCurrentBoard];
-        }
+        [self triggerAnalysisForCurrentBoard];
     });
 }
 
+- (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom {
+    // The visible board remains authoritative; refresh it using the requested orientation as a starting point.
+    dispatch_async(self.visionQueue, ^{
+        self->_tracker.calibration.whiteAtBottom=whiteAtBottom;
+    });
+    [self scheduleDebouncedCapture:0.05];
+}
+
+- (void)overlayDidRequestCalibrate {
+    _forceCalibration.store(true);
+    [self scheduleDebouncedCapture:0.05];
+}
+
 - (void)overlayDidRequestResync {
-    _lastSnapshot = RGBImage{};
-    _hasValidBoard = NO;
-    [self performCaptureCycle];
+    _resync.store(true);
+    ++_analysisSeq;
+    _hasValidBoard.store(false);
+    [self.overlay clearBoardOverlay];
+    [self scheduleDebouncedCapture:0.05];
     BOOL ar = ([CDConfig sharedConfig].language == 0);
     [self.overlay showStatusToast:ar ? @"جاري إعادة مزامنة الرقعة..." : @"Re-syncing board..."];
 }

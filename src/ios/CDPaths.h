@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)appSupportDir;
 + (NSString *)nnueNetworkPath;
 + (NSString *)calibrationPathForBundle:(NSString *)bundleID;
++ (NSString *)diagnosticsDir;
 @end
 
 NS_ASSUME_NONNULL_END

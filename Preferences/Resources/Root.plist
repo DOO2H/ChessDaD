@@ -44,7 +44,6 @@
 				<integer>1</integer>
 			</array>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -167,7 +166,6 @@
 				<integer>3</integer>
 			</array>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -300,7 +298,6 @@
 				<integer>1</integer>
 			</array>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -314,6 +311,24 @@
 			<string>PSButtonCell</string>
 			<key>label</key>
 			<string>إعادة معايرة الرقعة • Recalibrate Board</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>التشخيص • Diagnostics</string>
+			<key>footerText</key>
+			<string>يحفظ قائمة الفئات وصورة واحدة للرقعة محلياً في ChessDaD/diag. أوقف الخيار ثم فعّله لالتقاط تقرير جديد. • Saves the discovered classes and one board screenshot locally in ChessDaD/diag. Turn off and on to capture another report.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>key</key>
+			<string>diagnosticsEnabled</string>
+			<key>label</key>
+			<string>حفظ تقرير تشخيص • Save Diagnostics</string>
 		</dict>
 	</array>
 	<key>title</key>

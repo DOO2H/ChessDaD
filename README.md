@@ -34,10 +34,10 @@
 
 1. Download the **roothide** `.deb` (`iphoneos-arm64e`) from the [Releases](https://github.com/DOO2H/ChessDaD/releases) page (or `rootless` for Dopamine rootless).
 2. Open the `.deb` in **Sileo** and install, then respring.
-3. On install, `postinst` automatically runs `chessdad-bind` to locate **ChessAIRumble** on your device and bind `ChessDaD.plist` strictly to its bundle ID.
-   - If you install **ChessAIRumble** *after* installing ChessDaD, simply run `chessdad-bind` once in terminal (or NewTerm) and reopen the game.
+3. On install, and every time ChessDaD's settings pane opens, the helper scans installed apps and identifies the target by **CFBundleIdentifier**, with **CFBundleExecutable** as a secondary key. Changing the app's display name does not change the binding.
+4. Open **Settings → ChessDaD → التطبيق المستهدف (Target Application)** to choose an installed single-player chess app or return to automatic detection. After choosing an app, you can relaunch it from the prompt. Online chess apps are hidden from this list and remain blocked at runtime.
 
----
+**العربية:** تتعرف الأداة على التطبيق بمعرّفه الثابت حتى إذا تغيّر اسمه. يمكنك اختيار التطبيق من الإعدادات ← ChessDaD ← **التطبيق المستهدف**.
 
 ## 🎯 Automatic Calibration / المعايرة التلقائية
 
@@ -94,6 +94,10 @@ Frames were reconstructed from sprites and UI elements in the real screenshots. 
 | Full strength | 0/5/1 | 35264/35264 | 551/551 | 104.33 | 6/6 | 4 |
 
 No frame was misread or refused. جميع المربعات والوضعيات في هذا الاختبار قُرئت بشكل صحيح.
+
+### v1.0.1 target discovery
+
+Run `python3 tests/test_discovery.py` on Linux with GNUstep installed. The test uses mock installed apps and covers renamed apps, automatic discovery, manual selection, blocked apps, upgrades and relaunching.
 
 ## 📄 License
 Stockfish 19 is licensed under GPLv3. ChessDaD is open-source under GPLv3.

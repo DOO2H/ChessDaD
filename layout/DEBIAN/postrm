@@ -1,0 +1,38 @@
+#!/bin/sh
+set -e
+case "$1" in
+  remove|purge)
+;;
+  *)
+    exit 0
+    ;;
+esac
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+JB_PREFIX=""
+case "$SCRIPT_DIR" in
+  */var/lib/dpkg/info|*/var/lib/dpkg/updates|*/var/lib/dpkg/tmp.ci)
+    JB_PREFIX="${SCRIPT_DIR%/var/lib/dpkg/*}"
+    ;;
+  */Library/dpkg/info|*/Library/dpkg/updates|*/Library/dpkg/tmp.ci)
+    JB_PREFIX="${SCRIPT_DIR%/Library/dpkg/*}"
+    ;;
+  */DEBIAN)
+    JB_PREFIX="$(cd "$SCRIPT_DIR/.." && pwd)"
+    ;;
+  *)
+    if [ -n "${DPKG_ADMINDIR:-}" ]; then
+      case "$DPKG_ADMINDIR" in
+        */var/lib/dpkg) JB_PREFIX="${DPKG_ADMINDIR%/var/lib/dpkg}" ;;
+        */Library/dpkg) JB_PREFIX="${DPKG_ADMINDIR%/Library/dpkg}" ;;
+      esac
+    fi
+    if [ -z "$JB_PREFIX" ]; then
+      BINDER="$(command -v chessdad-bind 2>/dev/null || true)"
+      if [ -n "$BINDER" ]; then
+        JB_PREFIX="$(cd "$(dirname "$BINDER")/../.." && pwd)"
+      fi
+    fi
+    ;;
+esac
+rm -f "$JB_PREFIX/usr/libexec/chessdad-binding.plist" "$JB_PREFIX/usr/libexec/chessdad-previous-filter.plist"
+exit 0

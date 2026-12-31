@@ -1,65 +1,18 @@
 #import "CDScopeGuard.h"
+#import "CDAppDiscovery.h"
 
 @implementation CDScopeGuard
 
-+ (NSSet<NSString *> *)hardBlockedBundleIDs {
-    static NSSet<NSString *> *blocked = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        blocked = [NSSet setWithArray:@[
-            // Chess.com family
-            @"com.chess.iphone",
-            @"com.chess.ipad",
-            @"com.chess.chess",
-            @"com.chess.chesskid",
-            @"com.chessable.chessable",
-            // Lichess family
-            @"org.lichess.mobileapp",
-            @"org.lichess.mobileV2",
-            @"org.lichess.mobileapp.nightly",
-            // Play Magnus / chess24
-            @"com.chess24.chess24",
-            @"com.playmagnus.playmagnus",
-            @"com.playmagnus.magnustrainer",
-            // Online multiplayer chess apps
-            @"com.chessfriends.chessonline",
-            @"com.woodchop.chess",
-            @"com.hapticapps.chess",
-            @"com.hapticapps.ctl",
-            @"com.miniclip.chess",
-            @"com.kingsofgames.chessuniverse",
-            @"com.kingsofgames.chessuniverseplus",
-            @"com.Alienforcegames.ChessFusionFree",
-            @"com.netadapt.app.redhotpawn",
-            @"com.gravity.tfa",
-            // Apple system processes
-            @"com.apple.springboard",
-            @"com.apple.Preferences"
-        ]];
-    });
-    return blocked;
-}
-
 + (BOOL)isBundleIDBlocked:(NSString *)bundleID {
-    if (!bundleID.length) return YES;
-    if ([[self hardBlockedBundleIDs] containsObject:bundleID]) return YES;
-
-    NSString *lower = bundleID.lowercaseString;
-    NSArray<NSString *> *blockedSubstrings = @[
-        @"chess.com", @"lichess", @"chess24", @"playmagnus",
-        @"chesskingdom", @"socialchess", @"chessonline",
-        @"chessfriends", @"chessuniverse", @"redhotpawn",
-        @"com.apple."
-    ];
-    for (NSString *sub in blockedSubstrings) {
-        if ([lower containsString:sub]) return YES;
-    }
-    return NO;
+    return [CDAppDiscovery isBlockedBundleID:bundleID ?: @""];
 }
 
 + (BOOL)isCurrentProcessBlocked {
-    NSString *bid = NSBundle.mainBundle.bundleIdentifier;
-    return [self isBundleIDBlocked:bid ?: @""];
+    NSBundle *bundle=NSBundle.mainBundle;
+    NSString *bid=bundle.bundleIdentifier;
+    id exe=[bundle objectForInfoDictionaryKey:@"CFBundleExecutable"];
+    if(![exe isKindOfClass:[NSString class]])exe=bundle.executablePath.lastPathComponent;
+    return [CDAppDiscovery isBlockedBundleID:bid ?: @"" executable:exe ?: @""];
 }
 
 + (BOOL)scanViewForOnlineKeywords:(UIView *)view depth:(int)depth {

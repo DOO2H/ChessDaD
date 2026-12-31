@@ -1,4 +1,6 @@
 #import "CDRootListController.h"
+#import "CDTargetPicker.h"
+#import "../src/ios/CDAppDiscovery.h"
 #include <roothide.h>
 #include <notify.h>
 
@@ -10,11 +12,55 @@ static NSString *CDSharedMirrorPath(void) {
     return jbroot(@"/Library/Application Support/ChessDaD/prefs.plist");
 }
 
+@interface CDRootListController ()
+@property (nonatomic, assign) BOOL discovering;
+@end
+
 @implementation CDRootListController
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if(self.discovering)return;
+    self.discovering=YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        NSString *out=nil;
+        int rc=[CDTargetPicker runHelper:@[@"auto"] output:&out];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.discovering=NO;
+            if(rc)NSLog(@"[ChessDaD] Automatic discovery failed: %@",out);
+            [self reloadSpecifiers];
+        });
+    });
+}
+
+- (void)openTargetPicker:(PSSpecifier *)specifier {
+    CDTargetPicker *picker=[[CDTargetPicker alloc] init];
+    if(self.navigationController) {
+        [self.navigationController pushViewController:picker animated:YES];
+    } else {
+        UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:picker];
+        __weak UINavigationController *weakNav=nav;
+        picker.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc]
+            initWithBarButtonSystemItem:UIBarButtonSystemItemDone primaryAction:
+            [UIAction actionWithHandler:^(UIAction *action) {
+                [weakNav dismissViewControllerAnimated:YES completion:nil];
+            }]];
+        [self presentViewController:nav animated:YES completion:nil];
+    }
+}
 
 - (NSArray *)specifiers {
     if (!_specifiers) {
         _specifiers = [self loadSpecifiersFromPlistName:@"Root" target:self];
+    }
+    NSDictionary *app=[[CDAppDiscovery systemDiscovery] currentApp];
+    for(PSSpecifier *specifier in _specifiers) {
+        id action=[specifier propertyForKey:@"action"];
+        if([action isEqual:@"openTargetPicker:"]) {
+            NSString *label=@"التطبيق المستهدف • Target Application";
+            if(app)label=[label stringByAppendingFormat:@" — %@",app[@"displayName"]];
+            [specifier setProperty:label forKey:@"label"];
+        }
     }
     return _specifiers;
 }

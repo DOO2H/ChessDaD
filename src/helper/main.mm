@@ -1,0 +1,152 @@
+#import "../ios/CDAppDiscovery.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <limits.h>
+#include <unistd.h>
+#include <signal.h>
+#include <vector>
+#include <string>
+#include <fcntl.h>
+#include <sys/file.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <roothide.h>
+#include <sys/sysctl.h>
+#include <sys/proc.h>
+#endif
+
+static NSString *SelfPath(void) {
+    char path[PATH_MAX]={0},resolved[PATH_MAX]={0};
+#ifdef __APPLE__
+    uint32_t size=sizeof(path);
+    if(_NSGetExecutablePath(path,&size)!=0)return nil;
+#else
+    ssize_t n=readlink("/proc/self/exe",path,sizeof(path)-1);
+    if(n<=0)return nil;
+    path[n]=0;
+#endif
+    if(!realpath(path,resolved))return nil;
+    return [NSString stringWithUTF8String:resolved];
+}
+
+static int StopApp(NSDictionary *app) {
+    NSString *exe=[app objectForKey:@"executable"];
+    NSString *bundle=[app objectForKey:@"path"];
+    if(!exe.length||!bundle.length||[exe containsString:@"/"])return 1;
+    NSString *expected=[bundle stringByAppendingPathComponent:exe];
+    char resolved[PATH_MAX];
+    if(realpath(expected.fileSystemRepresentation,resolved))
+        expected=[NSString stringWithUTF8String:resolved];
+    std::vector<pid_t> pids;
+#ifdef __APPLE__
+    int mib[3]={CTL_KERN,KERN_PROC,KERN_PROC_ALL};
+    size_t len=0;
+    if(sysctl(mib,3,NULL,&len,NULL,0)!=0)return 1;
+    len+=32*sizeof(struct kinfo_proc);
+    std::vector<struct kinfo_proc> procs(len/sizeof(struct kinfo_proc));
+    len=procs.size()*sizeof(struct kinfo_proc);
+    if(sysctl(mib,3,procs.data(),&len,NULL,0)!=0)return 1;
+    for(size_t i=0;i<len/sizeof(struct kinfo_proc);i++) {
+        pid_t pid=procs[i].kp_proc.p_pid;
+        if(pid<=1||pid==getpid())continue;
+        int amib[3]={CTL_KERN,KERN_PROCARGS2,pid};
+        std::vector<char> buf(262144);
+        size_t size=buf.size();
+        if(sysctl(amib,3,buf.data(),&size,NULL,0)!=0||size<=sizeof(int))continue;
+        const char *start=buf.data()+sizeof(int);
+        size_t max=size-sizeof(int),n=0;
+        while(n<max&&start[n])++n;
+        std::string path(start,n);
+        // Normalize the /private prefix used by iOS for /var.
+        std::string want=expected.fileSystemRepresentation;
+        auto normalize=[](const std::string& s) {
+            return s.compare(0,12,"/private/var")==0?s.substr(8):s;
+        };
+        if(!path.empty()&&normalize(path)==normalize(want))pids.push_back(pid);
+    }
+#elif defined(CHESSDAD_TESTING)
+    NSArray *list=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/proc" error:NULL];
+    for(NSString *entry in list) {
+        int pid=entry.intValue;
+        if(pid<=1||pid==getpid())continue;
+        char path[PATH_MAX];
+        std::string link=std::string("/proc/")+entry.UTF8String+"/exe";
+        ssize_t n=readlink(link.c_str(),path,sizeof(path)-1);
+        if(n<=0)continue;
+        path[n]=0;
+        if(std::string(path)==expected.fileSystemRepresentation)pids.push_back(pid);
+    }
+#endif
+    for(pid_t pid:pids)if(kill(pid,SIGTERM)!=0&&errno!=ESRCH)return 1;
+    for(int i=0;i<20;i++) {
+        bool alive=false;
+        for(pid_t pid:pids)if(kill(pid,0)==0) {
+#ifdef __linux__
+            std::string link="/proc/"+std::to_string(pid)+"/exe";
+            char path[PATH_MAX];
+            if(readlink(link.c_str(),path,sizeof(path)-1)>0)alive=true;
+#else
+            alive=true;
+#endif
+        }
+        if(!alive)return 0;
+        usleep(50000);
+    }
+    for(pid_t pid:pids)kill(pid,SIGKILL);
+    usleep(50000);
+    return 0;
+}
+
+int main(int argc,char **argv) {
+ @autoreleasepool {
+    if(argc<2) {
+        fprintf(stderr,"Usage: chessdad-helper auto|reset|list|select <bundle-id>|stop <bundle-id>\n");
+        return 2;
+    }
+    NSString *selfPath=SelfPath();
+    if(!selfPath)return 1;
+    NSString *jb=[[[selfPath stringByDeletingLastPathComponent] stringByDeletingLastPathComponent]
+                   stringByDeletingLastPathComponent];
+    CDAppDiscovery *d=nil;
+#ifdef __APPLE__
+    if(geteuid()!=0){fprintf(stderr,"ChessDaD helper requires root privileges.\n");return 1;}
+    d=[CDAppDiscovery systemDiscovery];
+    (void)jb;
+#else
+    NSString *appRoot=[jb stringByDeletingLastPathComponent];
+    appRoot=[appRoot stringByAppendingPathComponent:@"root"];
+    d=[CDAppDiscovery discoveryWithJailbreakRoot:jb applicationRoot:appRoot];
+#endif
+    NSString *cmd=[NSString stringWithUTF8String:argv[1]];
+    NSString *error=nil;
+    BOOL ok=NO;
+    if(argc==2&&[cmd isEqualToString:@"auto"])ok=[d autoDiscover:&error resetManual:NO];
+    else if(argc==2&&[cmd isEqualToString:@"reset"])ok=[d autoDiscover:&error resetManual:YES];
+    else if(argc==2&&[cmd isEqualToString:@"list"]) {
+        NSData *data=[NSPropertyListSerialization dataWithPropertyList:[d availableApps]
+            format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+        if(data)fwrite(data.bytes,1,data.length,stdout);
+        return data?0:1;
+    } else if(argc==3&&[cmd isEqualToString:@"select"]) {
+        NSString *bid=[NSString stringWithUTF8String:argv[2]];
+        ok=[d selectBundleID:bid?:@"" error:&error];
+    } else if(argc==3&&[cmd isEqualToString:@"stop"]) {
+        NSString *bid=[NSString stringWithUTF8String:argv[2]];
+        NSDictionary *app=[d currentApp];
+        if(!app||![[app objectForKey:@"bundleID"] isEqualToString:bid]||
+           [CDAppDiscovery isBlockedBundleID:bid?:@"" executable:[app objectForKey:@"executable"]]) {
+            fprintf(stderr,"Refused: only the currently bound supported application can be stopped.\n");
+            return 1;
+        }
+        return StopApp(app);
+    } else {
+        fprintf(stderr,"Invalid helper command.\n");
+        return 2;
+    }
+    if(!ok){fprintf(stderr,"[ChessDaD] %s\n",error?error.UTF8String:"Operation failed");return 1;}
+    NSString *current=[d currentBundleID];
+    if(error)printf("[ChessDaD] %s\n",error.UTF8String);
+    else printf("[ChessDaD] Bound to %s\n",current?current.UTF8String:"");
+    return 0;
+ }
+}

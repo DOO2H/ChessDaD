@@ -1,4 +1,5 @@
 #import "CDModelReader.h"
+#import "CDAppDiscovery.h"
 #if defined(__clang__)
 #pragma clang diagnostic ignored "-Warc-unsafe-retained-assign"
 #endif
@@ -330,17 +331,6 @@ bool relatedClass(Class c) {
     return false;
 }
 
-bool blockedBundle(NSString *bid) {
-    std::string s=lower(utf8(bid));
-    if(s.empty())return true;
-    const char* blocked[]={"com.chess.","chess.com","lichess","chess24","playmagnus","chesskingdom",
-        "socialchess","chessonline","chessfriends","chessuniverse","chessable","redhotpawn",
-        "com.woodchop.chess","com.hapticapps.chess","com.hapticapps.ctl","com.miniclip.chess",
-        "chessfusion","com.gravity.tfa","com.apple."};
-    for(auto p:blocked)if(contains(s,p))return true;
-    return false;
-}
-
 bool isClassObject(id o) {
 #ifdef __APPLE__
     return class_isMetaClass(object_getClass(o));
@@ -366,22 +356,20 @@ static NSArray<NSString *> *_discoveredList;
 + (BOOL)isTargetApplication {
     NSBundle *b=NSBundle.mainBundle;
     NSString *bid=b.bundleIdentifier;
-    if(blockedBundle(bid))return NO;
-    if([bid isEqualToString:@"com.chessairumble.app"])return YES;
-    for(NSString *key in @[@"CFBundleDisplayName",@"CFBundleName",@"CFBundleExecutable"]) {
-        id value=[b objectForInfoDictionaryKey:key];
-        if([value isKindOfClass:[NSString class]]&&contains(normalizedName(value),"chessairumble"))return YES;
-    }
-    if(contains(normalizedName(b.bundlePath.lastPathComponent),"chessairumble"))return YES;
+    id value=[b objectForInfoDictionaryKey:@"CFBundleExecutable"];
+    NSString *exe=[value isKindOfClass:[NSString class]]?value:[b.executablePath lastPathComponent];
+    if([CDAppDiscovery isBlockedBundleID:bid?:@"" executable:exe?:@""])return NO;
 #ifdef __APPLE__
-    // chessdad-bind identifies the installed app and records its actual bundle identifier.
     NSString *path=jbroot(@"/Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist");
-    NSDictionary *filter=[NSDictionary dictionaryWithContentsOfFile:path];
-    id dict=[filter objectForKey:@"Filter"];
-    id bundles=[dict isKindOfClass:[NSDictionary class]]?[dict objectForKey:@"Bundles"]:nil;
-    if([bundles isKindOfClass:[NSArray class]]&&[bundles count]==1&&[bundles containsObject:bid])return YES;
+    NSData *filterData=[NSData dataWithContentsOfFile:path];
+    id parsed=filterData?[NSPropertyListSerialization propertyListWithData:filterData
+        options:NSPropertyListImmutable format:NULL error:NULL]:nil;
+    NSDictionary *filter=[parsed isKindOfClass:[NSDictionary class]]?(NSDictionary *)parsed:nil;
+    if(!filter&&[[NSFileManager defaultManager] isReadableFileAtPath:path])return NO;
+    return [CDAppDiscovery isRuntimeTarget:bid executable:exe filter:filter];
+#else
+    return [CDAppDiscovery isRuntimeTarget:bid executable:exe filter:nil];
 #endif
-    return NO;
 }
 
 - (void)discover {

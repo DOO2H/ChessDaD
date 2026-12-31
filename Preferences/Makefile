@@ -5,10 +5,12 @@ include $(THEOS)/makefiles/common.mk
 
 BUNDLE_NAME = ChessDaDPrefs
 
-ChessDaDPrefs_FILES = CDRootListController.m
+ChessDaDPrefs_FILES = CDRootListController.mm CDTargetPicker.mm ../src/ios/CDAppDiscovery.mm
 ChessDaDPrefs_FRAMEWORKS = UIKit Foundation CoreFoundation
 ChessDaDPrefs_PRIVATE_FRAMEWORKS = Preferences
 ChessDaDPrefs_INSTALL_PATH = /Library/PreferenceBundles
 ChessDaDPrefs_CFLAGS = -fobjc-arc -Wall -Wno-unused-function -DDISABLE_ROOTLESS_COMPAT_WARNING
+
+ChessDaDPrefs_CCFLAGS = -std=c++17 -Wall -Wno-unused-function
 
 include $(THEOS_MAKE_PATH)/bundle.mk

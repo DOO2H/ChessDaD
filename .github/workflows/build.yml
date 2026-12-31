@@ -97,10 +97,12 @@ jobs:
         run: |
           set -e
           mkdir -p dist
-          chmod +x layout/DEBIAN/postinst layout/usr/bin/chessdad-bind
+          chmod +x layout/DEBIAN/preinst layout/DEBIAN/postinst layout/DEBIAN/postrm layout/usr/bin/chessdad-bind
 
           echo "==> Building roothide (.deb iphoneos-arm64e)..."
           make clean || true
+          rm -rf packages
+          mkdir -p packages
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
           for f in packages/*.deb; do
             cp "$f" "dist/$(basename "$f" .deb)-roothide.deb"
@@ -108,11 +110,14 @@ jobs:
 
           echo "==> Building rootless (.deb iphoneos-arm64)..."
           make clean || true
+          rm -rf packages
+          mkdir -p packages
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           for f in packages/*.deb; do
             cp "$f" "dist/$(basename "$f" .deb)-rootless.deb"
           done
 
+          test "$(find dist -maxdepth 1 -name '*.deb' | wc -l)" -eq 2
           ls -lh dist/
 
       - name: Upload .deb Artifacts

@@ -1,6 +1,6 @@
 Package: com.doo2h.chessdad
 Name: ChessDaD
-Version: 1.0.1
+Version: 1.0.2
 Architecture: iphoneos-arm
 Description: Single-player chess analysis helper powered by Stockfish 19 + full NNUE for ChessAIRumble (vs AI only). Real-time board recognition, MultiPV 3 path arrows, Arabic/English tactical explanations, and pre-move blunder warnings. Online chess apps are hard-blocked.
 Maintainer: DOO2H

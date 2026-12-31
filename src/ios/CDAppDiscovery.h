@@ -12,6 +12,7 @@
 @property (nonatomic, strong) NSArray<NSString *> *scanDirectories;
 
 + (instancetype)systemDiscovery;
++ (instancetype)systemDiscoveryWithJailbreakRoot:(NSString *)jbRoot;
 + (instancetype)discoveryWithJailbreakRoot:(NSString *)jbRoot applicationRoot:(NSString *)applicationRoot;
 - (BOOL)isAutomatic;
 

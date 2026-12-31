@@ -110,8 +110,7 @@ int main(int argc,char **argv) {
     CDAppDiscovery *d=nil;
 #ifdef __APPLE__
     if(geteuid()!=0){fprintf(stderr,"ChessDaD helper requires root privileges.\n");return 1;}
-    d=[CDAppDiscovery systemDiscovery];
-    (void)jb;
+    d=[CDAppDiscovery systemDiscoveryWithJailbreakRoot:jb];
 #else
     NSString *appRoot=[jb stringByDeletingLastPathComponent];
     appRoot=[appRoot stringByAppendingPathComponent:@"root"];
@@ -147,6 +146,7 @@ int main(int argc,char **argv) {
     NSString *current=[d currentBundleID];
     if(error)printf("[ChessDaD] %s\n",error.UTF8String);
     else printf("[ChessDaD] Bound to %s\n",current?current.UTF8String:"");
+    printf("[ChessDaD] Filter: %s\n",d.filterPath.UTF8String);
     return 0;
  }
 }

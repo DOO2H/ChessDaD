@@ -58,7 +58,7 @@ static BOOL WritePlist(NSString *path,NSDictionary *dict,NSString **error) {
     std::vector<char> name(strlen(templ.fileSystemRepresentation)+1);
     strcpy(name.data(),templ.fileSystemRepresentation);
     int fd=mkstemp(name.data());
-    if(fd<0)return Fail(error,[NSString stringWithFormat:@"Could not create binding file: %s",strerror(errno)]);
+    if(fd<0)return Fail(error,[NSString stringWithFormat:@"Could not create binding file in %@: %s",[path stringByDeletingLastPathComponent],strerror(errno)]);
     const char *bytes=(const char *)data.bytes;
     size_t left=data.length;
     BOOL ok=YES;
@@ -108,11 +108,19 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
 #endif
 }
 
-+ (instancetype)systemDiscovery {
++ (instancetype)systemDiscovery { return [self systemDiscoveryWithJailbreakRoot:nil]; }
+
++ (instancetype)systemDiscoveryWithJailbreakRoot:(NSString *)jbRoot {
 #ifdef __APPLE__
     CDAppDiscovery *d=[[CDAppDiscovery alloc] init];
-    d.filterPath=jbroot(@"/Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist");
-    d.statePath=jbroot(@"/usr/libexec/chessdad-binding.plist");
+    // Prefer the jailbreak root derived from the helper's own location; libroothide's jbroot()
+    // can resolve to the read-only system volume in a setuid/restricted helper process.
+    BOOL useSelf=jbRoot.length && [[NSFileManager defaultManager] fileExistsAtPath:
+        [jbRoot stringByAppendingPathComponent:@"Library/MobileSubstrate/DynamicLibraries"]];
+    d.filterPath=useSelf ? [jbRoot stringByAppendingPathComponent:@"Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist"]
+                         : jbroot(@"/Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist");
+    d.statePath=useSelf ? [jbRoot stringByAppendingPathComponent:@"usr/libexec/chessdad-binding.plist"]
+                        : jbroot(@"/usr/libexec/chessdad-binding.plist");
     NSMutableArray *dirs=[NSMutableArray array];
     for(NSString *p in @[rootfs(@"/var/containers/Bundle/Application"),
                          jbroot(@"/var/containers/Bundle/Application"),

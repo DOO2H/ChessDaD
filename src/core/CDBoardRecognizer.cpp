@@ -1,0 +1,440 @@
+#include "CDBoardRecognizer.hpp"
+#include "CDChessEngineCore.hpp"
+#include <algorithm>
+#include <cmath>
+#include <sstream>
+
+namespace chessdad {
+
+namespace {
+
+inline bool isLightSquare(int file, int rank) {
+    return ((file + rank) & 1) == 1; // a1 (0,0) is dark (0), h1 (7,0) is light (1)
+}
+
+inline void samplePixel(const RGBImage& img, float fx, float fy, float& r, float& g, float& b) {
+    int x = std::clamp(static_cast<int>(fx), 0, img.width - 1);
+    int y = std::clamp(static_cast<int>(fy), 0, img.height - 1);
+    size_t idx = (static_cast<size_t>(y) * img.width + x) * img.channels;
+    r = img.data[idx + 0] / 255.0f;
+    g = img.data[idx + 1] / 255.0f;
+    b = img.data[idx + 2] / 255.0f;
+}
+
+inline float luma(float r, float g, float b) {
+    return 0.299f * r + 0.587f * g + 0.114f * b;
+}
+
+void computePatchFeatures(SquarePatch& p) {
+    constexpr int D = SquarePatch::kDim;
+    std::array<float, SquarePatch::kPixels> gray{};
+    float sumL = 0.0f;
+    for (int i = 0; i < SquarePatch::kPixels; ++i) {
+        float l = luma(p.rgb[i * 3 + 0], p.rgb[i * 3 + 1], p.rgb[i * 3 + 2]);
+        gray[i] = l;
+        sumL += l;
+    }
+    p.meanLuma = sumL / SquarePatch::kPixels;
+
+    float gEnergy = 0.0f;
+    p.grad.fill(0.0f);
+    for (int y = 1; y < D - 1; ++y) {
+        for (int x = 1; x < D - 1; ++x) {
+            float gx = -gray[(y - 1) * D + (x - 1)] + gray[(y - 1) * D + (x + 1)]
+                       -2.0f * gray[y * D + (x - 1)] + 2.0f * gray[y * D + (x + 1)]
+                       -gray[(y + 1) * D + (x - 1)] + gray[(y + 1) * D + (x + 1)];
+            float gy = -gray[(y - 1) * D + (x - 1)] - 2.0f * gray[(y - 1) * D + x] - gray[(y - 1) * D + (x + 1)]
+                       +gray[(y + 1) * D + (x - 1)] + 2.0f * gray[(y + 1) * D + x] + gray[(y + 1) * D + (x + 1)];
+            float mag = std::sqrt(gx * gx + gy * gy);
+            p.grad[y * D + x] = mag;
+            gEnergy += mag;
+        }
+    }
+    p.gradEnergy = gEnergy / SquarePatch::kPixels;
+}
+
+float znccFloat(const float* a, const float* b, int n) {
+    float ma = 0.0f, mb = 0.0f;
+    for (int i = 0; i < n; ++i) { ma += a[i]; mb += b[i]; }
+    ma /= n; mb /= n;
+    float num = 0.0f, da = 0.0f, db = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        float xa = a[i] - ma;
+        float xb = b[i] - mb;
+        num += xa * xb;
+        da  += xa * xa;
+        db  += xb * xb;
+    }
+    if (da < 1e-6f && db < 1e-6f) return 1.0f;
+    if (da < 1e-6f || db < 1e-6f) return 0.0f;
+    return num / std::sqrt(da * db);
+}
+
+float l1SimilarityRGB(const SquarePatch& a, const SquarePatch& b) {
+    float diff = 0.0f;
+    constexpr int N = SquarePatch::kPixels * 3;
+    for (int i = 0; i < N; ++i) {
+        diff += std::fabs(a.rgb[i] - b.rgb[i]);
+    }
+    return std::max(0.0f, 1.0f - (diff / N) * 2.5f);
+}
+
+SquarePatch synthesizeOppositeBg(const SquarePatch& srcWithPiece, const SquarePatch& srcEmptyBg, const SquarePatch& dstEmptyBg) {
+    SquarePatch out = dstEmptyBg;
+    for (int i = 0; i < SquarePatch::kPixels; ++i) {
+        float dr = std::fabs(srcWithPiece.rgb[i * 3 + 0] - srcEmptyBg.rgb[i * 3 + 0]);
+        float dg = std::fabs(srcWithPiece.rgb[i * 3 + 1] - srcEmptyBg.rgb[i * 3 + 1]);
+        float db = std::fabs(srcWithPiece.rgb[i * 3 + 2] - srcEmptyBg.rgb[i * 3 + 2]);
+        float delta = (dr + dg + db) / 3.0f;
+        // Soft alpha matte based on difference from background
+        float alpha = std::clamp((delta - 0.05f) / 0.14f, 0.0f, 1.0f);
+        for (int c = 0; c < 3; ++c) {
+            out.rgb[i * 3 + c] = alpha * srcWithPiece.rgb[i * 3 + c] + (1.0f - alpha) * dstEmptyBg.rgb[i * 3 + c];
+        }
+    }
+    computePatchFeatures(out);
+    return out;
+}
+
+} // namespace
+
+BoardRect BoardRecognizer::detectBoardRect(const RGBImage& img) {
+    BoardRect best;
+    if (!img.valid() || img.width < 64 || img.height < 64) return best;
+
+    // If image is already square (e.g., cropped board view), verify checkerboard periodicity first
+    int W = img.width, H = img.height;
+
+    // Compute grayscale downsampled to max 256px on longer side for fast edge projection
+    int scale = std::max(1, std::max(W, H) / 256);
+    int sw = W / scale, sh = H / scale;
+    std::vector<float> gray(sw * sh, 0.0f);
+    for (int y = 0; y < sh; ++y) {
+        for (int x = 0; x < sw; ++x) {
+            float r, g, b;
+            samplePixel(img, x * scale + 0.5f * scale, y * scale + 0.5f * scale, r, g, b);
+            gray[y * sw + x] = luma(r, g, b);
+        }
+    }
+
+    // Score candidate square regions using checkerboard alternation score:
+    // For a true 8x8 board, adjacent squares alternate high/low luminance consistently.
+    auto scoreCandidate = [&](int x0, int y0, int sz) -> float {
+        if (sz < 48 || x0 < 0 || y0 < 0 || x0 + sz > sw || y0 + sz > sh) return -1.0f;
+        float sqSz = sz / 8.0f;
+        float lightSum = 0.0f, darkSum = 0.0f;
+        float lightSq = 0.0f, darkSq = 0.0f;
+        int nL = 0, nD = 0;
+        for (int r = 0; r < 8; ++r) {
+            for (int f = 0; f < 8; ++f) {
+                // Sample corners of each square (less occluded by pieces)
+                float cx = x0 + (f + 0.16f) * sqSz;
+                float cy = y0 + (r + 0.16f) * sqSz;
+                int px = std::clamp(static_cast<int>(cx), 0, sw - 1);
+                int py = std::clamp(static_cast<int>(cy), 0, sh - 1);
+                float v = gray[py * sw + px];
+                if (((r + f) & 1) == 0) { lightSum += v; lightSq += v * v; nL++; }
+                else                    { darkSum  += v; darkSq  += v * v; nD++; }
+            }
+        }
+        float mL = lightSum / nL, mD = darkSum / nD;
+        float varL = std::max(0.0f, lightSq / nL - mL * mL);
+        float varD = std::max(0.0f, darkSq  / nD - mD * mD);
+        float contrast = std::fabs(mL - mD);
+        float stdSum = std::sqrt(varL) + std::sqrt(varD) + 0.03f;
+        // High contrast between alternating squares & low within-color variance
+        return (contrast / stdSum) * std::sqrt(static_cast<float>(sz) / std::min(sw, sh));
+    };
+
+    float bestScore = -1.0f;
+    int bx = 0, by = 0, bsz = std::min(sw, sh);
+
+    // Check full-width square centered vertically (most mobile chess apps)
+    int minDim = std::min(sw, sh);
+    for (float frac : {1.0f, 0.96f, 0.92f, 0.88f, 0.84f, 0.78f}) {
+        int sz = static_cast<int>(minDim * frac);
+        if (sz < 48) continue;
+        int xStep = std::max(2, (sw - sz) / 6);
+        int yStep = std::max(2, (sh - sz) / 10);
+        for (int y = 0; y <= sh - sz; y += yStep) {
+            for (int x = 0; x <= sw - sz; x += xStep) {
+                float sc = scoreCandidate(x, y, sz);
+                if (sc > bestScore) { bestScore = sc; bx = x; by = y; bsz = sz; }
+            }
+        }
+    }
+
+    // Local refinement around best candidate
+    for (int dsz = -4; dsz <= 4; dsz += 2) {
+        for (int dy = -4; dy <= 4; dy += 1) {
+            for (int dx = -4; dx <= 4; dx += 1) {
+                float sc = scoreCandidate(bx + dx, by + dy, bsz + dsz);
+                if (sc > bestScore) { bestScore = sc; bx += dx; by += dy; bsz += dsz; }
+            }
+        }
+    }
+
+    int rx = std::clamp(bx * scale, 0, W - 1);
+    int ry = std::clamp(by * scale, 0, H - 1);
+    int rsz = std::min({bsz * scale, W - rx, H - ry});
+
+    // Full-resolution 1-pixel grid-line refinement: maximize edge energy on the 7 interior horizontal & vertical square boundaries
+    int pad = std::min(20, rsz / 10);
+    int xMin = std::max(1, rx - pad), xMax = std::min(W - 2, rx + rsz + pad);
+    int yMin = std::max(1, ry - pad), yMax = std::min(H - 2, ry + rsz + pad);
+
+    std::vector<float> colEdge(W, 0.0f), rowEdge(H, 0.0f);
+    for (int y = yMin; y <= yMax; y += 2) {
+        for (int x = xMin; x <= xMax; x += 2) {
+            float rL, gL, bL, rR, gR, bR, rU, gU, bU, rD, gD, bD;
+            samplePixel(img, static_cast<float>(x - 1), static_cast<float>(y), rL, gL, bL);
+            samplePixel(img, static_cast<float>(x + 1), static_cast<float>(y), rR, gR, bR);
+            samplePixel(img, static_cast<float>(x), static_cast<float>(y - 1), rU, gU, bU);
+            samplePixel(img, static_cast<float>(x), static_cast<float>(y + 1), rD, gD, bD);
+            colEdge[x] += std::fabs(luma(rR, gR, bR) - luma(rL, gL, bL));
+            rowEdge[y] += std::fabs(luma(rD, gD, bD) - luma(rU, gU, bU));
+        }
+    }
+
+    auto gridScore = [&](int cx, int cy, int csz) -> float {
+        if (csz < 64 || cx < 0 || cy < 0 || cx + csz > W || cy + csz > H) return -1.0f;
+        float s = 0.0f;
+        for (int k = 1; k <= 7; ++k) {
+            int gx = cx + (csz * k) / 8;
+            int gy = cy + (csz * k) / 8;
+            if (gx >= 1 && gx < W - 1) s += colEdge[gx] + 0.5f * (colEdge[gx - 1] + colEdge[gx + 1]);
+            if (gy >= 1 && gy < H - 1) s += rowEdge[gy] + 0.5f * (rowEdge[gy - 1] + rowEdge[gy + 1]);
+        }
+        return s;
+    };
+
+    float bestGrid = -1.0f;
+    int fx = rx, fy = ry, fsz = rsz;
+    for (int dsz = -16; dsz <= 16; dsz += 2) {
+        int csz = rsz + dsz;
+        for (int dy = -12; dy <= 12; dy += 2) {
+            for (int dx = -12; dx <= 12; dx += 2) {
+                float sc = gridScore(rx + dx, ry + dy, csz);
+                if (sc > bestGrid) { bestGrid = sc; fx = rx + dx; fy = ry + dy; fsz = csz; }
+            }
+        }
+    }
+    // Final 1px polish
+    int px0 = fx, py0 = fy, psz0 = fsz;
+    for (int dsz = -2; dsz <= 2; ++dsz) {
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                float sc = gridScore(px0 + dx, py0 + dy, psz0 + dsz);
+                if (sc > bestGrid) { bestGrid = sc; fx = px0 + dx; fy = py0 + dy; fsz = psz0 + dsz; }
+            }
+        }
+    }
+
+    best.x = std::clamp(fx, 0, W - 1);
+    best.y = std::clamp(fy, 0, H - 1);
+    best.size = std::min({fsz, W - best.x, H - best.y});
+    return best;
+}
+
+SquarePatch BoardRecognizer::extractSquarePatch(const RGBImage& img, const BoardRect& rect,
+                                                int file, int rank, bool whiteAtBottom) {
+    SquarePatch patch;
+    if (!img.valid() || !rect.valid()) return patch;
+
+    int col = whiteAtBottom ? file : (7 - file);
+    int row = whiteAtBottom ? (7 - rank) : rank; // row 0 = top of board
+
+    float sqSz = rect.size / 8.0f;
+    // Inner 76% of square avoids borders & rank/file corner labels
+    float margin = 0.12f * sqSz;
+    float x0 = rect.x + col * sqSz + margin;
+    float y0 = rect.y + row * sqSz + margin;
+    float span = sqSz - 2.0f * margin;
+
+    constexpr int D = SquarePatch::kDim;
+    for (int py = 0; py < D; ++py) {
+        float fy = y0 + (py + 0.5f) * (span / D);
+        for (int px = 0; px < D; ++px) {
+            float fx = x0 + (px + 0.5f) * (span / D);
+            float r, g, b;
+            samplePixel(img, fx, fy, r, g, b);
+            int idx = (py * D + px) * 3;
+            patch.rgb[idx + 0] = r;
+            patch.rgb[idx + 1] = g;
+            patch.rgb[idx + 2] = b;
+        }
+    }
+    computePatchFeatures(patch);
+    return patch;
+}
+
+CalibrationData BoardRecognizer::calibrateFromStartPosition(const RGBImage& img, const BoardRect& rect, bool whiteAtBottom) {
+    CalibrationData cal;
+    cal.whiteAtBottom = whiteAtBottom;
+    if (!img.valid() || !rect.valid()) return cal;
+
+    ChessBoard start = ChessBoard::startPosition();
+    std::array<std::array<int, 2>, 13> counts{};
+    for (auto& arr : counts) arr.fill(0);
+    for (auto& arr : cal.hasTemplate) arr.fill(false);
+
+    // Accumulate all patches by (piece, squareColor)
+    for (int r = 0; r < 8; ++r) {
+        for (int f = 0; f < 8; ++f) {
+            Piece p = start.squares[makeSquare(f, r)];
+            int pi = static_cast<int>(p);
+            int sc = isLightSquare(f, r) ? 1 : 0;
+            SquarePatch sp = extractSquarePatch(img, rect, f, r, whiteAtBottom);
+            if (counts[pi][sc] == 0) {
+                cal.templates[pi][sc] = sp;
+            } else {
+                float w = static_cast<float>(counts[pi][sc]);
+                for (size_t i = 0; i < sp.rgb.size(); ++i) {
+                    cal.templates[pi][sc].rgb[i] = (cal.templates[pi][sc].rgb[i] * w + sp.rgb[i]) / (w + 1.0f);
+                }
+            }
+            counts[pi][sc]++;
+            cal.hasTemplate[pi][sc] = true;
+        }
+    }
+
+    // Recompute gradient features for averaged templates
+    for (int pi = 0; pi < 13; ++pi) {
+        for (int sc = 0; sc < 2; ++sc) {
+            if (cal.hasTemplate[pi][sc]) {
+                computePatchFeatures(cal.templates[pi][sc]);
+            }
+        }
+    }
+
+    // Synthesize missing opposite-color square templates (e.g. WK on light, WQ on dark, BK on dark, BQ on light)
+    for (int pi = 1; pi < 13; ++pi) {
+        if (cal.hasTemplate[pi][0] && !cal.hasTemplate[pi][1] && cal.hasTemplate[0][0] && cal.hasTemplate[0][1]) {
+            cal.templates[pi][1] = synthesizeOppositeBg(cal.templates[pi][0], cal.templates[0][0], cal.templates[0][1]);
+            cal.hasTemplate[pi][1] = true;
+        } else if (cal.hasTemplate[pi][1] && !cal.hasTemplate[pi][0] && cal.hasTemplate[0][0] && cal.hasTemplate[0][1]) {
+            cal.templates[pi][0] = synthesizeOppositeBg(cal.templates[pi][1], cal.templates[0][1], cal.templates[0][0]);
+            cal.hasTemplate[pi][0] = true;
+        }
+    }
+
+    cal.calibrated = cal.hasTemplate[0][0] && cal.hasTemplate[0][1];
+    return cal;
+}
+
+RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const BoardRect& rect, const CalibrationData& cal) {
+    RecognitionOutput out;
+    if (!img.valid() || !rect.valid() || !cal.calibrated) return out;
+
+    float confSum = 0.0f;
+    for (int r = 0; r < 8; ++r) {
+        for (int f = 0; f < 8; ++f) {
+            int sq = makeSquare(f, r);
+            int sc = isLightSquare(f, r) ? 1 : 0;
+            SquarePatch obs = extractSquarePatch(img, rect, f, r, cal.whiteAtBottom);
+
+            // Empty square fast check via gradient energy + RGB similarity
+            float bestScore = -1e9f;
+            int bestPiece = 0;
+
+            for (int pi = 0; pi < 13; ++pi) {
+                if (!cal.hasTemplate[pi][sc]) continue;
+                const SquarePatch& tmpl = cal.templates[pi][sc];
+
+                float rgbSim  = l1SimilarityRGB(obs, tmpl);
+                float rgbZNCC = znccFloat(obs.rgb.data(), tmpl.rgb.data(), SquarePatch::kPixels * 3);
+                float gradZNCC = znccFloat(obs.grad.data(), tmpl.grad.data(), SquarePatch::kPixels);
+                float energyDiff = std::fabs(obs.gradEnergy - tmpl.gradEnergy);
+
+                float score = 0.0f;
+                if (pi == 0) {
+                    // Empty square has near-zero internal gradient energy even when highlighted (yellow/green tint)
+                    float emptyGradSim = std::max(0.0f, 1.0f - energyDiff * 8.0f);
+                    if (obs.gradEnergy < tmpl.gradEnergy + 0.035f) {
+                        score = 0.20f * rgbSim + 0.80f * emptyGradSim + 0.15f;
+                    } else {
+                        score = 0.45f * rgbSim + 0.55f * emptyGradSim - 0.25f;
+                    }
+                } else {
+                    // Piece: combine RGB L1, RGB ZNCC (invariant to uniform highlight tint), and gradient ZNCC (shape!)
+                    score = 0.40f * rgbSim + 0.30f * rgbZNCC + 0.30f * gradZNCC - 0.15f * energyDiff;
+                }
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestPiece = pi;
+                }
+            }
+
+            out.squares[sq] = static_cast<Piece>(bestPiece);
+            confSum += std::clamp(bestScore, 0.0f, 1.0f);
+            if (bestScore < 0.55f) out.lowConfidenceCount++;
+        }
+    }
+
+    out.avgConfidence = confSum / 64.0f;
+    out.ok = true;
+    return out;
+}
+
+float BoardRecognizer::boardDiffScore(const RGBImage& a, const RGBImage& b, const BoardRect& rect) {
+    if (!a.valid() || !b.valid() || !rect.valid() || a.width != b.width || a.height != b.height) return 1.0f;
+    int step = std::max(2, rect.size / 64);
+    float diff = 0.0f;
+    int samples = 0;
+    for (int y = rect.y; y < rect.y + rect.size && y < a.height; y += step) {
+        for (int x = rect.x; x < rect.x + rect.size && x < a.width; x += step) {
+            float r1, g1, b1, r2, g2, b2;
+            samplePixel(a, static_cast<float>(x), static_cast<float>(y), r1, g1, b1);
+            samplePixel(b, static_cast<float>(x), static_cast<float>(y), r2, g2, b2);
+            diff += (std::fabs(r1 - r2) + std::fabs(g1 - g2) + std::fabs(b1 - b2)) / 3.0f;
+            samples++;
+        }
+    }
+    return samples > 0 ? (diff / samples) : 0.0f;
+}
+
+std::string CalibrationData::serialize() const {
+    std::ostringstream oss;
+    oss << "CHESSDAD_CAL_V1 " << (whiteAtBottom ? 1 : 0) << " " << (calibrated ? 1 : 0) << "\n";
+    for (int pi = 0; pi < 13; ++pi) {
+        for (int sc = 0; sc < 2; ++sc) {
+            oss << (hasTemplate[pi][sc] ? 1 : 0);
+            if (hasTemplate[pi][sc]) {
+                for (float v : templates[pi][sc].rgb) {
+                    int iv = std::clamp(static_cast<int>(std::round(v * 255.0f)), 0, 255);
+                    oss << " " << iv;
+                }
+            }
+            oss << "\n";
+        }
+    }
+    return oss.str();
+}
+
+bool CalibrationData::deserialize(const std::string& blob) {
+    std::istringstream iss(blob);
+    std::string magic;
+    int wab = 1, cal = 0;
+    if (!(iss >> magic >> wab >> cal) || magic != "CHESSDAD_CAL_V1") return false;
+    whiteAtBottom = (wab != 0);
+    calibrated = (cal != 0);
+    for (int pi = 0; pi < 13; ++pi) {
+        for (int sc = 0; sc < 2; ++sc) {
+            int has = 0;
+            if (!(iss >> has)) return false;
+            hasTemplate[pi][sc] = (has != 0);
+            if (hasTemplate[pi][sc]) {
+                for (float& v : templates[pi][sc].rgb) {
+                    int iv = 0;
+                    if (!(iss >> iv)) return false;
+                    v = std::clamp(iv, 0, 255) / 255.0f;
+                }
+                computePatchFeatures(templates[pi][sc]);
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace chessdad

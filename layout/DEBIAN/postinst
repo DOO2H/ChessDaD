@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# Locate chessdad-bind relative to dpkg root or PATH
+if command -v chessdad-bind >/dev/null 2>&1; then
+  chessdad-bind || true
+else
+  for p in /usr/bin/chessdad-bind /var/jb/usr/bin/chessdad-bind; do
+    if [ -x "$p" ]; then
+      "$p" || true
+      break
+    fi
+  done
+fi
+exit 0

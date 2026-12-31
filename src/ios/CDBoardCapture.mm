@@ -1,0 +1,125 @@
+#import "CDBoardCapture.h"
+#import <QuartzCore/QuartzCore.h>
+
+@implementation CDBoardCapture
+
++ (nullable UIWindow *)findHostGameWindow {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (!app) return nil;
+
+    // Prefer active foreground UIWindowScene on iOS 16
+    for (UIScene *scene in app.connectedScenes) {
+        if (scene.activationState != UISceneActivationStateForegroundActive) continue;
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *w in ws.windows) {
+            if (w.hidden || w.alpha < 0.05) continue;
+            if ([NSStringFromClass([w class]) isEqualToString:@"CDOverlayWindow"]) continue;
+            if (w.isKeyWindow) return w;
+        }
+        for (UIWindow *w in ws.windows) {
+            if (w.hidden || w.alpha < 0.05) continue;
+            if ([NSStringFromClass([w class]) isEqualToString:@"CDOverlayWindow"]) continue;
+            return w;
+        }
+    }
+    return nil;
+}
+
++ (void)scanView:(UIView *)view inWindow:(UIWindow *)window bestRect:(CGRect *)bestRect bestScore:(CGFloat *)bestScore depth:(int)depth {
+    if (!view || view.hidden || view.alpha < 0.05 || depth > 14) return;
+    CGRect frameInWin = [view convertRect:view.bounds toView:window];
+    CGFloat w = frameInWin.size.width;
+    CGFloat h = frameInWin.size.height;
+    CGFloat minScreen = MIN(window.bounds.size.width, window.bounds.size.height);
+
+    // Candidate board view: nearly square, between 55% and 102% of screen width
+    if (w >= minScreen * 0.55 && h >= minScreen * 0.55 && w <= minScreen * 1.02 && h <= minScreen * 1.02) {
+        CGFloat aspect = MIN(w, h) / MAX(w, h);
+        if (aspect >= 0.94) {
+            NSString *cls = NSStringFromClass([view class]).lowercaseString;
+            CGFloat bonus = 1.0;
+            if ([cls containsString:@"board"] || [cls containsString:@"chess"] ||
+                [cls containsString:@"skview"] || [cls containsString:@"scnview"] || [cls containsString:@"mtkview"]) {
+                bonus = 1.35;
+            }
+            // Prefer views that aren't the full-screen root view
+            if (h < window.bounds.size.height * 0.85) bonus *= 1.2;
+            CGFloat score = w * aspect * bonus;
+            if (score > *bestScore) {
+                *bestScore = score;
+                *bestRect = frameInWin;
+            }
+        }
+    }
+
+    for (UIView *sub in view.subviews) {
+        [self scanView:sub inWindow:window bestRect:bestRect bestScore:bestScore depth:depth + 1];
+    }
+}
+
++ (CGRect)findBoardFrameInViewHierarchy:(UIWindow *)window {
+    if (!window) return CGRectZero;
+    CGRect best = CGRectZero;
+    CGFloat bestScore = 0.0;
+    [self scanView:window inWindow:window bestRect:&best bestScore:&bestScore depth:0];
+    return best;
+}
+
++ (chessdad::RGBImage)captureWindowRGB:(UIWindow *)window {
+    chessdad::RGBImage out;
+    if (!window) return out;
+
+    CGSize sz = window.bounds.size;
+    int W = (int)floor(sz.width);
+    int H = (int)floor(sz.height);
+    if (W < 64 || H < 64) return out;
+
+    // Render at 1.0x point scale into RGBA bitmap
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(W, H) format:fmt];
+
+    UIImage *snapshot = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        BOOL ok = [window drawViewHierarchyInRect:CGRectMake(0, 0, W, H) afterScreenUpdates:NO];
+        if (!ok) {
+            [window.layer renderInContext:ctx.CGContext];
+        }
+    }];
+
+    CGImageRef cgImg = snapshot.CGImage;
+    if (!cgImg) return out;
+
+    out.width = W;
+    out.height = H;
+    out.channels = 4;
+    out.data.resize((size_t)W * (size_t)H * 4);
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef bmp = CGBitmapContextCreate(out.data.data(), W, H, 8, (size_t)W * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!bmp) {
+        out.data.clear();
+        out.width = out.height = 0;
+        return out;
+    }
+    CGContextDrawImage(bmp, CGRectMake(0, 0, W, H), cgImg);
+    CGContextRelease(bmp);
+    return out;
+}
+
++ (int)squareForPoint:(CGPoint)pt inBoardFrame:(CGRect)boardFrame whiteAtBottom:(BOOL)whiteAtBottom {
+    if (CGRectIsEmpty(boardFrame) || !CGRectContainsPoint(boardFrame, pt)) return -1;
+    CGFloat sqW = boardFrame.size.width / 8.0;
+    CGFloat sqH = boardFrame.size.height / 8.0;
+    int col = (int)floor((pt.x - boardFrame.origin.x) / sqW);
+    int row = (int)floor((pt.y - boardFrame.origin.y) / sqH);
+    if (col < 0 || col > 7 || row < 0 || row > 7) return -1;
+    int file = whiteAtBottom ? col : (7 - col);
+    int rank = whiteAtBottom ? (7 - row) : row;
+    return chessdad::makeSquare(file, rank);
+}
+
+@end

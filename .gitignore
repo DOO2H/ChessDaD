@@ -1,0 +1,7 @@
+.theos/
+packages/
+third_party/
+tests/rendered/
+*.nnue
+*.deb
+.DS_Store

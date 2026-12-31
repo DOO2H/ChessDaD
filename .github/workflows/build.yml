@@ -1,0 +1,99 @@
+name: Build ChessDaD (Dopamine roothide & rootless)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (dpkg, ldid)
+        run: |
+          brew install dpkg ldid
+
+      - name: Install roothide/theos & iOS 16.5 SDK
+        run: |
+          git clone --recursive https://github.com/roothide/theos.git /tmp/theos
+          mkdir -p /tmp/theos/sdks
+          curl -fSL -o /tmp/iPhoneOS16.5.sdk.tar.xz https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+          tar -xf /tmp/iPhoneOS16.5.sdk.tar.xz -C /tmp/theos/sdks
+          rm -f /tmp/iPhoneOS16.5.sdk.tar.xz
+
+      - name: Fetch Stockfish 19 (sf_19) & Verify Full NNUE Network
+        run: |
+          mkdir -p third_party
+          git clone --depth 1 --branch sf_19 https://github.com/official-stockfish/Stockfish.git third_party/stockfish
+          mkdir -p "layout/Library/Application Support/ChessDaD"
+          curl -fSL -o "layout/Library/Application Support/ChessDaD/nn-1a298aa575a0.nnue" \
+            "https://data.stockfishchess.org/nn/nn-1a298aa575a0.nnue"
+          echo "1a298aa575a085434d29027978dc36867fe9c5bcea9376654b7a8eba1e52dfc2  layout/Library/Application Support/ChessDaD/nn-1a298aa575a0.nnue" | shasum -a 256 -c -
+
+      - name: Build Stockfish 19 Static Library for iOS (arm64 + arm64e, NEON + DotProd)
+        run: |
+          set -e
+          SDK_PATH="/tmp/theos/sdks/iPhoneOS16.5.sdk"
+          CXX_BIN="$(xcrun --sdk iphoneos --find clang++)"
+          AR_BIN="$(xcrun --sdk iphoneos --find ar)"
+          SF_SRC="third_party/stockfish/src"
+          OUT_DIR="third_party/stockfish/build-ios"
+          mkdir -p "$OUT_DIR/arm64/nnue/features" "$OUT_DIR/arm64/syzygy" \
+                   "$OUT_DIR/arm64e/nnue/features" "$OUT_DIR/arm64e/syzygy"
+
+          SF_FILES="attacks.cpp benchmark.cpp bitboard.cpp evaluate.cpp misc.cpp movegen.cpp movepick.cpp position.cpp search.cpp thread.cpp timeman.cpp tt.cpp uci.cpp ucioption.cpp tune.cpp syzygy/tbprobe.cpp nnue/nnue_accumulator.cpp nnue/nnue_misc.cpp nnue/network.cpp nnue/features/half_ka_v2_hm.cpp nnue/features/full_threats.cpp nnue/features/pp_3wide.cpp engine.cpp score.cpp memory.cpp"
+
+          for ARCH in arm64 arm64e; do
+            echo "==> Compiling Stockfish 19 ($ARCH)..."
+            for f in $SF_FILES; do
+              "$CXX_BIN" -arch "$ARCH" -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 \
+                -std=c++17 -O3 -DNDEBUG -DIS_64BIT -DUSE_NEON=8 -DUSE_NEON_DOTPROD \
+                -DNNUE_EMBEDDING_OFF -fno-exceptions -fPIC \
+                -I"$SF_SRC" -c "$SF_SRC/$f" -o "$OUT_DIR/$ARCH/$f.o" &
+            done
+            wait
+            "$AR_BIN" rcs "$OUT_DIR/libstockfish-$ARCH.a" $(for f in $SF_FILES; do echo "$OUT_DIR/$ARCH/$f.o"; done)
+          done
+
+          lipo -create "$OUT_DIR/libstockfish-arm64.a" "$OUT_DIR/libstockfish-arm64e.a" -output "$OUT_DIR/libstockfish.a"
+          lipo -info "$OUT_DIR/libstockfish.a"
+          ls -lh "$OUT_DIR/libstockfish.a"
+
+      - name: Build roothide (iphoneos-arm64e) & rootless (iphoneos-arm64) .deb packages
+        env:
+          THEOS: /tmp/theos
+        run: |
+          set -e
+          mkdir -p dist
+          chmod +x layout/DEBIAN/postinst layout/usr/bin/chessdad-bind
+
+          echo "==> Building roothide (.deb iphoneos-arm64e)..."
+          make clean || true
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+          for f in packages/*.deb; do
+            cp "$f" "dist/$(basename "$f" .deb)-roothide.deb"
+          done
+
+          echo "==> Building rootless (.deb iphoneos-arm64)..."
+          make clean || true
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          for f in packages/*.deb; do
+            cp "$f" "dist/$(basename "$f" .deb)-rootless.deb"
+          done
+
+          ls -lh dist/
+
+      - name: Upload .deb Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChessDaD-iOS-debs
+          path: dist/*.deb
+          retention-days: 30

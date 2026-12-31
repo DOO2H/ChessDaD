@@ -1,0 +1,56 @@
+#!/bin/sh
+# ChessDaD safe bundle binder for Dopamine roothide / rootless
+# Discovers the installed ChessAIRumble app's CFBundleIdentifier on-device,
+# refuses all online chess apps, and writes ONLY ChessAIRumble to ChessDaD.plist.
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+JB_PREFIX="$(cd "$SCRIPT_DIR/../.." && pwd)"
+PLIST_PATH="$JB_PREFIX/Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist"
+APP_SUPPORT="$JB_PREFIX/Library/Application Support/ChessDaD"
+
+mkdir -p "$APP_SUPPORT"
+chmod 0755 "$APP_SUPPORT" 2>/dev/null || true
+chmod 0644 "$APP_SUPPORT"/*.nnue 2>/dev/null || true
+
+FOUND_BID=""
+for info in /var/containers/Bundle/Application/*/*.app/Info.plist; do
+  [ -f "$info" ] || continue
+  APP_DIR="$(dirname "$info")"
+  APP_BASE="$(basename "$APP_DIR" .app | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
+  DISP_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$info" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$info" 2>/dev/null || true)"
+  NORM_NAME="$(printf '%s' "$DISP_NAME" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
+  BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info" 2>/dev/null || true)"
+  [ -n "$BID" ] || continue
+
+  case "$APP_BASE:$NORM_NAME" in
+    *chessairumble*)
+      LOWER_BID="$(printf '%s' "$BID" | tr '[:upper:]' '[:lower:]')"
+      case "$LOWER_BID" in
+        *chess.com*|*com.chess.*|*lichess*|*chess24*|*playmagnus*|*chesskingdom*|*socialchess*|*chessonline*|*chessfriends*|*chessuniverse*|*redhotpawn*|*com.gravity.tfa*|*com.apple.*)
+          echo "[ChessDaD] Refused blocked online/system bundle ID: $BID"
+          continue
+          ;;
+      esac
+      FOUND_BID="$BID"
+      break
+      ;;
+  esac
+done
+
+if [ -n "$FOUND_BID" ] && [ -d "$(dirname "$PLIST_PATH")" ]; then
+  cat > "$PLIST_PATH" <<EOF
+{
+	Filter = {
+		Bundles = (
+			"$FOUND_BID",
+		);
+	};
+}
+EOF
+  chmod 0644 "$PLIST_PATH" 2>/dev/null || true
+  echo "[ChessDaD] Bound filter strictly to ChessAIRumble ($FOUND_BID)"
+else
+  echo "[ChessDaD] ChessAIRumble not found yet. Install ChessAIRumble and run 'chessdad-bind'."
+fi
+exit 0

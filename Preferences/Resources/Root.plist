@@ -1,0 +1,322 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>عام • General</string>
+			<key>footerText</key>
+			<string>يعمل داخل ChessAIRumble (ضد الكمبيوتر فقط). تطبيقات الشطرنج أونلاين محظورة بالكامل داخل الكود. • Active only in ChessAIRumble (vs AI). Online chess apps are hard-blocked.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>key</key>
+			<string>enabled</string>
+			<key>label</key>
+			<string>تفعيل الأداة • Enable ChessDaD</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>0</integer>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>language</string>
+			<key>label</key>
+			<string>اللغة • Language</string>
+			<key>validTitles</key>
+			<array>
+				<string>العربية (RTL)</string>
+				<string>English</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+			</array>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>محرك Stockfish 19 • Engine &amp; Strength</string>
+			<key>footerText</key>
+			<string>مضبوط افتراضياً لـ iPhone 13 Pro Max (A15): نواتا الأداء (2 Threads) و 64MB Hash لتجنب الحرارة وقيود الذاكرة.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>0</integer>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>preset</string>
+			<key>label</key>
+			<string>وضع القوة • Mode Preset</string>
+			<key>validTitles</key>
+			<array>
+				<string>متوازن • Balanced (1.0s)</string>
+				<string>سريع • Fast (0.4s)</string>
+				<string>أقصى دقة • Max Accuracy (2.5s / D22)</string>
+				<string>تدريب • Training Elo</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+				<integer>3</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<integer>1600</integer>
+			<key>key</key>
+			<string>trainingElo</string>
+			<key>max</key>
+			<integer>3190</integer>
+			<key>min</key>
+			<integer>1320</integer>
+			<key>showValue</key>
+			<true/>
+			<key>label</key>
+			<string>مستوى التدريب • Training Elo</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>2</integer>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>threads</string>
+			<key>label</key>
+			<string>الأنوية • Threads (A15)</string>
+			<key>validTitles</key>
+			<array>
+				<string>1 Thread (Low Heat)</string>
+				<string>2 Threads (A15 P-Cores Recommended)</string>
+				<string>3 Threads (Max)</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>1</integer>
+				<integer>2</integer>
+				<integer>3</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>64</integer>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>hashMB</string>
+			<key>label</key>
+			<string>الذاكرة • Hash Size</string>
+			<key>validTitles</key>
+			<array>
+				<string>32 MB</string>
+				<string>64 MB (Recommended)</string>
+				<string>128 MB</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>32</integer>
+				<integer>64</integer>
+				<integer>128</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>3</integer>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>multiPV</string>
+			<key>label</key>
+			<string>النقلات المقترحة • MultiPV</string>
+			<key>validTitles</key>
+			<array>
+				<string>1 (أفضل نقلة فقط)</string>
+				<string>2</string>
+				<string>3 (أفضل 3 نقلات)</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>1</integer>
+				<integer>2</integer>
+				<integer>3</integer>
+			</array>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>الواجهة والتحذيرات • Overlay &amp; Warnings</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>2</integer>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>blunderSensitivity</string>
+			<key>label</key>
+			<string>تحذير الأخطاء • Blunder Warning</string>
+			<key>validTitles</key>
+			<array>
+				<string>إيقاف • Off</string>
+				<string>صارم • Strict (35/80/150 cp)</string>
+				<string>عادي • Normal (50/100/200 cp)</string>
+				<string>فادح فقط • Blunders Only (200 cp)</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+				<integer>3</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>key</key>
+			<string>showEvalBar</string>
+			<key>label</key>
+			<string>شريط التقييم • Eval Bar</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>key</key>
+			<string>showPVPreview</string>
+			<key>label</key>
+			<string>معاينة المسار • PV Preview (2-3 plies)</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>key</key>
+			<string>showExplanationPanel</string>
+			<key>label</key>
+			<string>لوحة الشرح التعليمي • Educational Panel</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>0</integer>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>arrowStyle</string>
+			<key>label</key>
+			<string>نمط الأسهم • Arrow Style</string>
+			<key>validTitles</key>
+			<array>
+				<string>كلاسيكي • Classic</string>
+				<string>نيون • Neon Glow</string>
+				<string>بسيط • Minimal</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>0</integer>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>theme</string>
+			<key>label</key>
+			<string>السمة • Theme</string>
+			<key>validTitles</key>
+			<array>
+				<string>ليلي • Midnight Dark</string>
+				<string>زمردي • Emerald Glass</string>
+				<string>ملكي ذهبي • Royal Gold</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>0</integer>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>panelPosition</string>
+			<key>label</key>
+			<string>مكان اللوحة • Panel Position</string>
+			<key>validTitles</key>
+			<array>
+				<string>الأعلى • Top</string>
+				<string>الأسفل • Bottom</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+			</array>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>المعايرة • Calibration</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>triggerRecalibrate:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>إعادة معايرة الرقعة • Recalibrate Board</string>
+		</dict>
+	</array>
+	<key>title</key>
+	<string>ChessDaD</string>
+</dict>
+</plist>

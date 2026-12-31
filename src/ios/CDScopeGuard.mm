@@ -8,11 +8,9 @@
 }
 
 + (BOOL)isCurrentProcessBlocked {
-    NSBundle *bundle=NSBundle.mainBundle;
-    NSString *bid=bundle.bundleIdentifier;
-    id exe=[bundle objectForInfoDictionaryKey:@"CFBundleExecutable"];
-    if(![exe isKindOfClass:[NSString class]])exe=bundle.executablePath.lastPathComponent;
-    return [CDAppDiscovery isBlockedBundleID:bid ?: @"" executable:exe ?: @""];
+    NSBundle *bundle = NSBundle.mainBundle;
+    if (!bundle) return YES;
+    return [CDAppDiscovery isBlockedAppAtPath:bundle.bundlePath info:bundle.infoDictionary];
 }
 
 + (BOOL)scanViewForOnlineKeywords:(UIView *)view depth:(int)depth {
@@ -42,7 +40,12 @@
 
 + (BOOL)isOnlinePvPModeVisibleInWindow:(UIWindow *)window {
     if (!window) return NO;
-    return [self scanViewForOnlineKeywords:window depth:0];
+    @try {
+        return [self scanViewForOnlineKeywords:window depth:0];
+    } @catch (NSException *e) {
+        (void)e;
+        return NO;
+    }
 }
 
 @end

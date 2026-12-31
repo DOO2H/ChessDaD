@@ -103,8 +103,8 @@ int main(int argc,char **argv) {
   reset_files()
   app("org.example.notes","Notes","ChessAIRumble")
   r=h("auto")
-  check(r.returncode==0 and not listing() and bound()==["com.chessairumble.app"],
-        "display name alone does not identify a target")
+  check(r.returncode==0 and bound()==["com.chessairumble.app"],
+        "display name alone does not trigger auto-discovery")
   check(runtime("org.example.notes","Notes")[0]==0,"runtime ignores misleading display name")
 
   target=app("com.chessairumble.app","MainGame","ChessAIRumble",binary=True)
@@ -116,7 +116,7 @@ int main(int argc,char **argv) {
   items=listing()
   check(r.returncode==0 and bound()==["com.chessairumble.app"] and runtime("com.chessairumble.app","MainGame")==(1,0),
         "renamed app with the same bundle identifier keeps working")
-  check(len(items)==1 and items[0]["displayName"]=="فعالية رأس السنة" and
+  check(len(items)==2 and items[0]["displayName"]=="فعالية رأس السنة" and
         items[0]["bundleID"]=="com.chessairumble.app" and items[0]["iconPath"].endswith("AppIcon60x60@2x.png"),
         "picker data contains updated display name, bundle identifier and icon")
 
@@ -144,7 +144,8 @@ int main(int argc,char **argv) {
    ("com.apple.Preferences","Preferences"),("org.example.fakechess","Lichess")]
   for bid,exe in blocked:app(bid,exe,"ChessAIRumble")
   ids=[a["bundleID"] for a in listing()]
-  check(set(ids)=={"org.vendor.chess-rumble","org.example.offlinechess"},"picker hides all blocked online and system applications")
+  check("org.vendor.chess-rumble" in ids and "org.example.offlinechess" in ids and all(b not in ids for b,_ in blocked),
+        "picker hides all blocked online and system applications while listing allowed apps")
 
   r=h("select","org.example.offlinechess")
   try:
@@ -159,10 +160,17 @@ int main(int argc,char **argv) {
    r=h("select",bid)
    refused=refused and r.returncode!=0 and filt.read_bytes()==saved
   check(refused,"helper refuses every blocked application and preserves the filter")
-  check(h("select","org.example.notes").returncode!=0 and
+  check(h("select","ChessAiRumble").returncode!=0 and
         h("select","org.example.missingchess").returncode!=0 and
         h("select","../../etc/passwd").returncode!=0 and filt.read_bytes()==saved,
-        "helper refuses unrelated, missing and malformed selections")
+        "helper refuses non-reverse-DNS (ChessAiRumble), missing and malformed selections")
+
+  # User can pick a non-blocked offline app even if its bundle ID has no 'chess' token, and runtime injects into it
+  r_pick=h("select","org.example.notes")
+  check(r_pick.returncode==0 and bound()==["org.example.notes"] and runtime("org.example.notes","Notes")==(1,0),
+        "manual selection of any non-blocked installed app writes exact reverse-DNS filter and passes runtime")
+  # Restore offlinechess selection for subsequent checks
+  h("select","org.example.offlinechess")
 
   app("org.example.offlinechess","OfflineChess","Event Name",path=offline)
   r=h("auto")
@@ -342,6 +350,55 @@ int main(int argc,char **argv) {
          "fake roothide .jbroot tree binds cleanly via root shell even when usr/libexec is non-writable")
   finally:
    os.chmod(rh_jb/"usr/libexec",0o755)
+  # v1.0.5 critical regressions: ChessAiRumble, Chess.com UUID, URL schemes, and wiping bad stored state
+  shutil.rmtree(apps)
+  apps.mkdir(parents=True)
+  reset_files()
+  # 1. Repackaged Chess.com at known UUID 9382A3FC-EFB8-4307-9C3B-36FACBA48ACF with edited CFBundleIdentifier
+  cc_uuid_app = apps / "9382A3FC-EFB8-4307-9C3B-36FACBA48ACF" / "Chess.app"
+  app("ChessAiRumble", "Chess", "ChessAiRumble", path=cc_uuid_app)
+  cc_uuid_renamed = apps / "9382A3FC-EFB8-4307-9C3B-36FACBA48ACF" / "ChessRenamed.app"
+  app("com.fake.offlinechess", "Chess", "Offline", path=cc_uuid_renamed)
+  # 2. App with Chess.com URL scheme in Info.plist
+  url_app = apps / "URLSCHEME-1" / "Sneaky.app"
+  url_app.mkdir(parents=True, exist_ok=True)
+  write(url_app / "Info.plist", {
+    "CFBundleIdentifier": "com.sneaky.repack",
+    "CFBundleExecutable": "Sneaky",
+    "CFBundleDisplayName": "Sneaky",
+    "CFBundlePackageType": "APPL",
+    "CFBundleURLTypes": [{"CFBundleURLSchemes": ["chesscom"]}],
+  }, binary=True)
+  # 3. Stale bad filter + binding from device (ChessAiRumble)
+  write(filt, {"Filter": {"Bundles": ["ChessAiRumble"]}})
+  bad_state = jb / "var/mobile/Library/ChessDaD/binding.plist"
+  write(bad_state, {"BundleID": "ChessAiRumble", "Executable": "Chess", "Manual": True})
+
+  check(len(listing()) == 0, "v1.0.5 picker hides ChessAiRumble, known Chess.com UUID, and chesscom URL-scheme repack")
+  check(h("select", "ChessAiRumble").returncode != 0, "v1.0.5 select refuses ChessAiRumble")
+  check(h("select", "com.chess.iphone").returncode != 0, "v1.0.5 select refuses com.chess.iphone")
+  check(h("select", "com.fake.offlinechess").returncode != 0, "v1.0.5 select refuses app inside blocked Chess.com UUID")
+  check(h("select", "com.sneaky.repack").returncode != 0, "v1.0.5 select refuses app with chesscom URL scheme")
+  check(runtime("ChessAiRumble", "Chess") == (0, 1), "v1.0.5 runtime blocks ChessAiRumble even when filter names it")
+
+  r_wipe = h("auto")
+  check(r_wipe.returncode == 0 and bound() == ["com.doo2h.chessdad.disabled"] and not bad_state.exists(),
+        "v1.0.5 helper auto wipes bad ChessAiRumble filter and binding.plist to disabled")
+
+  # Same wipe test via root shell chessdad-bind
+  write(filt, {"Filter": {"Bundles": ["ChessAiRumble"]}})
+  write(bad_state, {"BundleID": "ChessAiRumble", "Executable": "Chess", "Manual": True})
+  r_bind = subprocess.run([str(jb/"usr/bin/chessdad-bind")], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+  check(r_bind.returncode == 0 and bound() == ["com.doo2h.chessdad.disabled"] and not bad_state.exists(),
+        "v1.0.5 chessdad-bind wipes bad ChessAiRumble filter and binding.plist to disabled")
+
+  # Now install a real offline chess app and verify filter is always reverse-DNS
+  real_off = app("com.shredderchess.shredder", "Shredder", "Shredder Chess")
+  r_sel = h("select", "com.shredderchess.shredder")
+  check(r_sel.returncode == 0 and bound() == ["com.shredderchess.shredder"] and "." in bound()[0] and
+        runtime("com.shredderchess.shredder", "Shredder") == (1, 0),
+        "v1.0.5 selecting legitimate offline chess app binds exact reverse-DNS CFBundleIdentifier")
+
 finally:
  shutil.rmtree(BUILD,ignore_errors=True)
 

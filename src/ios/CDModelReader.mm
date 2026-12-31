@@ -402,7 +402,7 @@ static NSArray<NSString *> *_discoveredList;
     NSString *bid=b.bundleIdentifier;
     id value=[b objectForInfoDictionaryKey:@"CFBundleExecutable"];
     NSString *exe=[value isKindOfClass:[NSString class]]?value:[b.executablePath lastPathComponent];
-    if([CDAppDiscovery isBlockedBundleID:bid?:@"" executable:exe?:@""])return NO;
+    if([CDAppDiscovery isBlockedAppAtPath:b.bundlePath info:b.infoDictionary])return NO;
 #ifdef __APPLE__
     auto readPlist=^NSDictionary *(NSString *p) {
         if(!p.length)return nil;

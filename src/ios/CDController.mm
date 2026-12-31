@@ -226,10 +226,13 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     // Load saved calibration for this bundle
     [self loadCalibration];
 
-    // Initialize Stockfish 19 + full NNUE off the main thread
-    [self initializeEngineAsync];
+    CDConfig *cfg = [CDConfig sharedConfig];
+    // Lazy-init Stockfish 19 + NNUE ONLY when enabled (never on startup when disabled).
+    if (cfg.enabled) {
+        [self initializeEngineAsync];
+    }
 
-    // Attach passthrough overlay window on main thread
+    // Attach passthrough overlay window on main thread (kept hidden when disabled)
     dispatch_async(dispatch_get_main_queue(), ^{
         [self attachOverlayWindow];
         [self registerDarwinNotifications];
@@ -271,26 +274,38 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
 - (void)attachOverlayWindow {
     if (self.overlay) return;
-    UIWindow *host = [CDBoardCapture findHostGameWindow];
-    UIWindowScene *scene = host ? host.windowScene : nil;
-    self.overlay = [[CDOverlayWindow alloc] initWithWindowScene:scene];
-    self.overlay.actionDelegate = self;
-    self.overlay.hidden = NO;
-    [self.overlay applyConfig:[CDConfig sharedConfig]];
+    @try {
+        UIWindow *host = [CDBoardCapture findHostGameWindow];
+        UIWindowScene *scene = host ? host.windowScene : nil;
+        CDConfig *cfg = [CDConfig sharedConfig];
+        self.overlay = [[CDOverlayWindow alloc] initWithWindowScene:scene];
+        self.overlay.actionDelegate = self;
+        [self.overlay applyConfig:cfg];
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] attachOverlayWindow exception guarded: %@", e);
+    }
 }
 
 - (void)registerDarwinNotifications {
     int token1 = 0;
     notify_register_dispatch("com.doo2h.chessdad/prefsChanged", &token1, dispatch_get_main_queue(), ^(int t) {
-        CDConfig *cfg = [CDConfig sharedConfig];
-        if (CFAbsoluteTimeGetCurrent() - cfg.lastLocalSaveTime < 0.4) return;
-        [cfg reload];
-        [self.overlay applyConfig:cfg];
-        if (cfg.enabled) {
-            self->_suspended.store(false);
-            if (!self->_engineReady.load()) [self initializeEngineAsync];
+        @try {
+            CDConfig *cfg = [CDConfig sharedConfig];
+            if (CFAbsoluteTimeGetCurrent() - cfg.lastLocalSaveTime < 0.4) return;
+            [cfg reload];
+            if (!self.overlay && cfg.enabled) [self attachOverlayWindow];
+            [self.overlay applyConfig:cfg];
+            if (cfg.enabled) {
+                self->_suspended.store(false);
+                self->_engineErrorShown.store(false);
+                if (!self->_engineReady.load()) [self initializeEngineAsync];
+                [self performCaptureCycle];
+            } else {
+                [self suspendAnalysis];
+            }
+        } @catch (NSException *e) {
+            NSLog(@"[ChessDaD] prefsChanged exception guarded: %@", e);
         }
-        [self performCaptureCycle];
     });
     int token2 = 0;
     notify_register_dispatch("com.doo2h.chessdad/recalibrate", &token2, dispatch_get_main_queue(), ^(int t) {
@@ -359,8 +374,14 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     ++_analysisSeq;
     _hasValidBoard.store(false);
     _refreshDisplay.store(true);
-    if(_engineReady.load())_engine->stop();
-    [self.overlay clearBoardOverlay];
+    if(_engineReady.load() && _engine)_engine->stop();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.overlay clearBoardOverlay];
+        CDConfig *cfg = [CDConfig sharedConfig];
+        if (!cfg.enabled) {
+            [self.overlay applyConfig:cfg];
+        }
+    });
 }
 
 - (MoveList)recognizeMoveStrip:(const RGBImage&)snap rect:(BoardRect)rect {
@@ -490,14 +511,19 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
     // Read the application's live model first, always on the main UI thread.
     NSMutableArray *controllers=[NSMutableArray array];
-    CDCollectController(host.rootViewController,controllers,0);
-    CDAddRoot(controllers,UIApplication.sharedApplication.delegate);
-    CDAddRoot(controllers,host.windowScene.delegate);
     NSMutableArray *views=[NSMutableArray array];
     NSMutableArray *uiTexts=[NSMutableArray array];
-    CDCollectView(host,host,views,uiTexts,0);
-    NSMutableArray *roots=[controllers mutableCopy];
-    [roots addObjectsFromArray:views];
+    NSMutableArray *roots=[NSMutableArray array];
+    @try {
+        CDCollectController(host.rootViewController,controllers,0);
+        CDAddRoot(controllers,UIApplication.sharedApplication.delegate);
+        CDAddRoot(controllers,host.windowScene.delegate);
+        CDCollectView(host,host,views,uiTexts,0);
+        [roots addObjectsFromArray:controllers];
+        [roots addObjectsFromArray:views];
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] View/controller scan exception guarded: %@", e);
+    }
     ModelReadResult model;
     @try {
         model=[self.modelReader readFromRoots:roots];
@@ -679,8 +705,8 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
 - (void)handleTouchBeganAtPoint:(CGPoint)pt {
     CDConfig *cfg = [CDConfig sharedConfig];
-    if (!_hasValidBoard.load()) { _selectedFromSq=-1; return; }
-    if (!self.started || !cfg.enabled || CGRectIsEmpty(self.overlay.boardFrame)) return;
+    if (!self.started || !cfg.enabled || _suspended.load()) { _selectedFromSq=-1; return; }
+    if (!_hasValidBoard.load() || !self.overlay || CGRectIsEmpty(self.overlay.boardFrame)) { _selectedFromSq=-1; return; }
 
     int sq = [CDBoardCapture squareForPoint:pt inBoardFrame:self.overlay.boardFrame whiteAtBottom:cfg.whiteAtBottom];
     if (sq < 0) return;
@@ -707,7 +733,8 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 }
 
 - (void)handleTouchEndedAtPoint:(CGPoint)pt {
-    if (!self.started) return;
+    CDConfig *cfg = [CDConfig sharedConfig];
+    if (!self.started || !cfg.enabled || _suspended.load()) return;
     [self scheduleDebouncedCapture:0.14];
     _lastHoveredToSq = -1;
 }

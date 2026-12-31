@@ -113,12 +113,12 @@
     return section==0?1:self.apps.count;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return section==1?@"تطبيقات الشطرنج الفردي • Single-player chess apps":nil;
+    return section==1?@"التطبيقات المثبتة المسموحة • Allowed installed apps":nil;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if(section==0)return self.status;
-    if(!self.apps.count)return @"لم يتم العثور على تطبيقات شطرنج فردي مثبتة.\nNo installed single-player chess apps were found. Online chess apps are blocked.";
-    return @"يتم التعرف على التطبيق بمعرّفه الثابت، حتى إذا تغيّر اسمه. تطبيقات الشطرنج أونلاين محظورة.\nApps are identified by their stable bundle ID. Online chess apps are blocked.";
+    if(!self.apps.count)return @"لم يتم العثور على تطبيقات مسموحة مثبتة.\nNo allowed installed apps were found. Online chess apps are blocked.";
+    return @"اختر التطبيق الأوفلاين الذي تريد حقن الأداة فيه. تطبيقات الشطرنج أونلاين (مثل Chess.com و Lichess) محظورة ومخفية تلقائياً.\nPick the offline app to inject into. Online chess apps (Chess.com, Lichess, etc.) are hard-blocked and hidden.";
 }
 
 - (UIImage *)iconForApp:(NSDictionary *)app {
@@ -179,8 +179,9 @@
         if(indexPath.row>=(NSInteger)self.apps.count)return;
         NSDictionary *app=self.apps[indexPath.row];
         NSString *bid=app[@"bundleID"];
-        if([CDAppDiscovery isBlockedBundleID:bid executable:app[@"executable"]]) {
-            [self alert:@"ChessDaD" message:@"هذا التطبيق محظور.\nThis application is blocked."];
+        if(![CDAppDiscovery isValidReverseDNSBundleID:bid] ||
+           [CDAppDiscovery isBlockedBundleID:bid executable:app[@"executable"]]) {
+            [self alert:@"ChessDaD" message:@"هذا التطبيق محظور أو معرّفه غير صالح.\nThis application is blocked or has an invalid bundle ID."];
             [self readState];
             return;
         }

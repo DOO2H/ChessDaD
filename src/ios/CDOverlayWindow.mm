@@ -310,29 +310,35 @@ using namespace chessdad;
 
 // Strict touch passthrough: only intercept touches on interactive overlay controls!
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (!self.menuCard.hidden) {
-        CGPoint p = [self convertPoint:point toView:self.menuCard];
-        if ([self.menuCard pointInside:p withEvent:event]) {
-            return [self.menuCard hitTest:p withEvent:event];
+    @try {
+        if (self.hidden || !self.currentConfig || !self.currentConfig.enabled) {
+            return nil;
         }
-        // Tap outside menu closes it once per touch sequence
-        if (!self.menuDismissing) {
-            self.menuDismissing = YES;
-            [self toggleMenu:nil];
+        if (self.menuCard && !self.menuCard.hidden) {
+            CGPoint p = [self convertPoint:point toView:self.menuCard];
+            if ([self.menuCard pointInside:p withEvent:event]) {
+                return [self.menuCard hitTest:p withEvent:event];
+            }
+            if (!self.menuDismissing) {
+                self.menuDismissing = YES;
+                [self toggleMenu:nil];
+            }
+            return nil;
         }
-        return nil;
-    }
-    if (!self.floatingButton.hidden) {
-        CGPoint p = [self convertPoint:point toView:self.floatingButton];
-        if ([self.floatingButton pointInside:p withEvent:event]) {
-            return self.floatingButton;
+        if (self.floatingButton && !self.floatingButton.hidden) {
+            CGPoint p = [self convertPoint:point toView:self.floatingButton];
+            if ([self.floatingButton pointInside:p withEvent:event]) {
+                return self.floatingButton;
+            }
         }
-    }
-    if (!self.explainPanel.hidden && self.explainPanel.alpha > 0.1) {
-        CGPoint p = [self convertPoint:point toView:self.explainPanel];
-        if ([self.explainPanel pointInside:p withEvent:event]) {
-            return [self.explainPanel hitTest:p withEvent:event];
+        if (self.explainPanel && !self.explainPanel.hidden && self.explainPanel.alpha > 0.1) {
+            CGPoint p = [self convertPoint:point toView:self.explainPanel];
+            if ([self.explainPanel pointInside:p withEvent:event]) {
+                return [self.explainPanel hitTest:p withEvent:event];
+            }
         }
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] hitTest exception guarded: %@", e);
     }
     return nil; // Pass straight through to the chess app!
 }
@@ -370,6 +376,8 @@ using namespace chessdad;
 }
 
 - (void)handleButtonPan:(UIPanGestureRecognizer *)pan {
+    @try {
+    if (!self.currentConfig || !self.currentConfig.enabled) return;
     CGPoint tr = [pan translationInView:self.rootViewController.view];
     [pan setTranslation:CGPointZero inView:self.rootViewController.view];
 
@@ -400,10 +408,19 @@ using namespace chessdad;
             self.floatingButton.center = CGPointMake(snapX, snapY);
             self.floatingButton.alpha = 0.48;
         } completion:^(BOOL finished) {
-            self.currentConfig.floatingButtonX = self.floatingButton.frame.origin.x;
-            self.currentConfig.floatingButtonY = self.floatingButton.frame.origin.y;
-            [self.currentConfig save];
+            @try {
+                if (self.currentConfig) {
+                    self.currentConfig.floatingButtonX = self.floatingButton.frame.origin.x;
+                    self.currentConfig.floatingButtonY = self.floatingButton.frame.origin.y;
+                    [self.currentConfig save];
+                }
+            } @catch (NSException *e) {
+                NSLog(@"[ChessDaD] pan save exception guarded: %@", e);
+            }
         }];
+    }
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] handleButtonPan exception guarded: %@", e);
     }
 }
 
@@ -623,78 +640,122 @@ using namespace chessdad;
 }
 
 - (void)toggleMenu:(id)sender {
-    BOOL willShow = self.menuCard.hidden;
-    if (willShow) {
-        [self syncMenuFromConfig:self.currentConfig];
-        self.menuCard.alpha = 0.0;
-        self.menuCard.transform = CGAffineTransformMakeScale(0.92, 0.92);
-        self.menuDismissing = NO;
-        self.menuCard.hidden = NO;
-        [UIView animateWithDuration:0.2 animations:^{
-            self.menuCard.alpha = 1.0;
-            self.menuCard.transform = CGAffineTransformIdentity;
-            self.floatingButton.alpha = 0.96;
-        }];
-    } else {
-        [UIView animateWithDuration:0.18 animations:^{
-            self.menuCard.alpha = 0.0;
-            self.floatingButton.alpha = 0.48;
-        } completion:^(BOOL finished) {
+    @try {
+        if (!self.currentConfig || !self.currentConfig.enabled) {
             self.menuCard.hidden = YES;
+            self.floatingButton.hidden = YES;
             self.menuDismissing = NO;
-        }];
+            self.hidden = YES;
+            return;
+        }
+        BOOL willShow = self.menuCard.hidden;
+        if (willShow) {
+            [self syncMenuFromConfig:self.currentConfig];
+            self.menuCard.alpha = 0.0;
+            self.menuCard.transform = CGAffineTransformMakeScale(0.92, 0.92);
+            self.menuDismissing = NO;
+            self.menuCard.hidden = NO;
+            [UIView animateWithDuration:0.2 animations:^{
+                self.menuCard.alpha = 1.0;
+                self.menuCard.transform = CGAffineTransformIdentity;
+                self.floatingButton.alpha = 0.96;
+            }];
+        } else {
+            [UIView animateWithDuration:0.18 animations:^{
+                self.menuCard.alpha = 0.0;
+                self.floatingButton.alpha = 0.48;
+            } completion:^(BOOL finished) {
+                self.menuCard.hidden = YES;
+                self.menuDismissing = NO;
+            }];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] toggleMenu exception guarded: %@", e);
     }
 }
 
 - (void)syncMenuFromConfig:(CDConfig *)cfg {
-    self.enableSwitch.on = cfg.enabled;
-    self.presetSeg.selectedSegmentIndex = MAX(0, MIN(3, (NSInteger)cfg.preset));
-    self.eloSlider.value = (float)cfg.trainingElo;
-    BOOL ar = (cfg.language == 0);
-    self.eloValueLabel.text = ar
-        ? [NSString stringWithFormat:@"مستوى التدريب (Elo): %ld", (long)cfg.trainingElo]
-        : [NSString stringWithFormat:@"Training Strength (Elo): %ld", (long)cfg.trainingElo];
-    self.multiPVSeg.selectedSegmentIndex = MAX(0, MIN(2, cfg.multiPV - 1));
-    self.blunderSeg.selectedSegmentIndex = MAX(0, MIN(3, (NSInteger)cfg.blunderSensitivity));
-    self.arrowStyleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)cfg.arrowStyle));
-    self.explainSwitch.on = cfg.showExplanationPanel;
-    self.pvPreviewSwitch.on = cfg.showPVPreview;
+    @try {
+        if (!cfg) return;
+        self.enableSwitch.on = cfg.enabled;
+        self.presetSeg.selectedSegmentIndex = MAX(0, MIN(3, (NSInteger)cfg.preset));
+        self.eloSlider.value = (float)MAX(1320, MIN(3190, cfg.trainingElo));
+        BOOL ar = (cfg.language == 0);
+        self.eloValueLabel.text = ar
+            ? [NSString stringWithFormat:@"مستوى التدريب (Elo): %ld", (long)cfg.trainingElo]
+            : [NSString stringWithFormat:@"Training Strength (Elo): %ld", (long)cfg.trainingElo];
+        self.multiPVSeg.selectedSegmentIndex = MAX(0, MIN(2, cfg.multiPV - 1));
+        self.blunderSeg.selectedSegmentIndex = MAX(0, MIN(3, (NSInteger)cfg.blunderSensitivity));
+        self.arrowStyleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)cfg.arrowStyle));
+        self.explainSwitch.on = cfg.showExplanationPanel;
+        self.pvPreviewSwitch.on = cfg.showPVPreview;
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] syncMenuFromConfig exception guarded: %@", e);
+    }
 }
 
 - (void)menuControlChanged:(id)sender {
-    CDConfig *cfg = self.currentConfig;
-    cfg.enabled              = self.enableSwitch.on;
-    cfg.preset               = (CDEnginePreset)self.presetSeg.selectedSegmentIndex;
-    cfg.trainingElo          = (NSInteger)round(self.eloSlider.value / 50.0) * 50;
-    cfg.multiPV              = self.multiPVSeg.selectedSegmentIndex + 1;
-    cfg.blunderSensitivity   = (CDBlunderSensitivity)self.blunderSeg.selectedSegmentIndex;
-    cfg.arrowStyle           = (CDArrowStyle)self.arrowStyleSeg.selectedSegmentIndex;
-    cfg.showExplanationPanel = self.explainSwitch.on;
-    cfg.showPVPreview        = self.pvPreviewSwitch.on;
-    [cfg save];
-    [self syncMenuFromConfig:cfg];
-    [self applyConfig:cfg];
-    [self.actionDelegate overlayDidChangeConfig:cfg];
+    @try {
+        CDConfig *cfg = self.currentConfig ?: [CDConfig sharedConfig];
+        if (!cfg) return;
+        cfg.enabled              = self.enableSwitch.on;
+        cfg.preset               = (CDEnginePreset)MAX(0, MIN(3, self.presetSeg.selectedSegmentIndex));
+        cfg.trainingElo          = MAX(1320, MIN(3190, (NSInteger)round(self.eloSlider.value / 50.0) * 50));
+        cfg.multiPV              = MAX(1, MIN(3, self.multiPVSeg.selectedSegmentIndex + 1));
+        cfg.blunderSensitivity   = (CDBlunderSensitivity)MAX(0, MIN(3, self.blunderSeg.selectedSegmentIndex));
+        cfg.arrowStyle           = (CDArrowStyle)MAX(0, MIN(2, self.arrowStyleSeg.selectedSegmentIndex));
+        cfg.showExplanationPanel = self.explainSwitch.on;
+        cfg.showPVPreview        = self.pvPreviewSwitch.on;
+        [cfg save];
+        [self syncMenuFromConfig:cfg];
+        [self applyConfig:cfg];
+        if ([self.actionDelegate respondsToSelector:@selector(overlayDidChangeConfig:)]) {
+            [self.actionDelegate overlayDidChangeConfig:cfg];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] menuControlChanged exception guarded: %@", e);
+    }
 }
 
 - (void)onOrientTap {
-    self.currentConfig.whiteAtBottom = !self.currentConfig.whiteAtBottom;
-    [self.currentConfig save];
-    [self.actionDelegate overlayDidToggleOrientation:self.currentConfig.whiteAtBottom];
-    BOOL ar = (self.currentConfig.language == 0);
-    [self showStatusToast:self.currentConfig.whiteAtBottom
-        ? (ar ? @"أنت تلعب بالأبيض ♔" : @"Playing as White ♔")
-        : (ar ? @"أنت تلعب بالأسود ♚" : @"Playing as Black ♚")];
+    @try {
+        if (!self.currentConfig || !self.currentConfig.enabled) return;
+        self.currentConfig.whiteAtBottom = !self.currentConfig.whiteAtBottom;
+        [self.currentConfig save];
+        if ([self.actionDelegate respondsToSelector:@selector(overlayDidToggleOrientation:)]) {
+            [self.actionDelegate overlayDidToggleOrientation:self.currentConfig.whiteAtBottom];
+        }
+        BOOL ar = (self.currentConfig.language == 0);
+        [self showStatusToast:self.currentConfig.whiteAtBottom
+            ? (ar ? @"أنت تلعب بالأبيض ♔" : @"Playing as White ♔")
+            : (ar ? @"أنت تلعب بالأسود ♚" : @"Playing as Black ♚")];
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] onOrientTap exception guarded: %@", e);
+    }
 }
 
 - (void)onCalibrateTap {
-    [self toggleMenu:nil];
-    [self.actionDelegate overlayDidRequestCalibrate];
+    @try {
+        if (!self.currentConfig || !self.currentConfig.enabled) return;
+        [self toggleMenu:nil];
+        if ([self.actionDelegate respondsToSelector:@selector(overlayDidRequestCalibrate)]) {
+            [self.actionDelegate overlayDidRequestCalibrate];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] onCalibrateTap exception guarded: %@", e);
+    }
 }
 
 - (void)onResyncTap {
-    [self toggleMenu:nil];
-    [self.actionDelegate overlayDidRequestResync];
+    @try {
+        if (!self.currentConfig || !self.currentConfig.enabled) return;
+        [self toggleMenu:nil];
+        if ([self.actionDelegate respondsToSelector:@selector(overlayDidRequestResync)]) {
+            [self.actionDelegate overlayDidRequestResync];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] onResyncTap exception guarded: %@", e);
+    }
 }
 
 - (void)setBoardFrame:(CGRect)boardFrame {
@@ -704,22 +765,38 @@ using namespace chessdad;
 }
 
 - (void)applyConfig:(CDConfig *)config {
-    self.currentConfig = config;
-    self.boardView.config = config;
-    self.boardView.hidden = !config.enabled;
-    self.explainPanel.hidden = !(config.enabled && config.showExplanationPanel && self.boardView->_hasAnalysis);
+    @try {
+        if (!config) return;
+        self.currentConfig = config;
+        self.boardView.config = config;
+        if (!config.enabled) {
+            self.floatingButton.hidden = YES;
+            self.menuCard.hidden = YES;
+            self.menuDismissing = NO;
+            self.boardView.hidden = YES;
+            self.explainPanel.hidden = YES;
+            self.blunderBanner.hidden = YES;
+            self.hidden = YES;
+            return;
+        }
+        self.hidden = NO;
+        self.floatingButton.hidden = NO;
+        self.boardView.hidden = NO;
+        self.explainPanel.hidden = !(config.showExplanationPanel && self.boardView->_hasAnalysis);
 
-    // Position explanation panel (Top or Bottom)
-    CGFloat panelH = self.explainCollapsed ? 34.0 : 108.0;
-    CGFloat py = (config.panelPosition == 1) ? (self.bounds.size.height - panelH - 36.0) : 52.0;
-    self.explainPanel.frame = CGRectMake(12.0, py, self.bounds.size.width - 24.0, panelH);
+        CGFloat panelH = self.explainCollapsed ? 34.0 : 108.0;
+        CGFloat py = (config.panelPosition == 1) ? (self.bounds.size.height - panelH - 36.0) : 52.0;
+        self.explainPanel.frame = CGRectMake(12.0, py, self.bounds.size.width - 24.0, panelH);
 
-    BOOL ar = (config.language == 0);
-    NSTextAlignment align = ar ? NSTextAlignmentRight : NSTextAlignmentLeft;
-    self.explainHeaderLabel.textAlignment = align;
-    self.explainBodyLabel.textAlignment = align;
+        BOOL ar = (config.language == 0);
+        NSTextAlignment align = ar ? NSTextAlignmentRight : NSTextAlignmentLeft;
+        self.explainHeaderLabel.textAlignment = align;
+        self.explainBodyLabel.textAlignment = align;
 
-    [self.boardView setNeedsDisplay];
+        [self.boardView setNeedsDisplay];
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] applyConfig exception guarded: %@", e);
+    }
 }
 
 - (void)updateAnalysis:(const AnalysisResult &)analysis

@@ -1,7 +1,7 @@
 #!/bin/sh
 # ChessDaD safe bundle binder for Dopamine roothide / rootless
-# Identifies the target by CFBundleIdentifier (and CFBundleExecutable as secondary),
-# never the display name, refuses all online chess apps, and writes the filter
+# Identifies the target by reverse-DNS CFBundleIdentifier (never display name),
+# refuses all online chess apps and non-reverse-DNS IDs, and writes the filter
 # and state plists directly from the root shell with multi-location fallbacks.
 set -e
 
@@ -34,9 +34,17 @@ atomic_write() {
   return 1
 }
 
+is_valid_reverse_dns() {
+  case "$1" in
+    ""|.*|*.|*..*|*[!A-Za-z0-9._-]*) return 1 ;;
+    *.*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 is_blocked_id() {
+  is_valid_reverse_dns "$1" || return 0
   L="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
-  [ -n "$L" ] || return 0
   case "$L" in
     com.chess.*|*chess.com*|*lichess*|*chess24*|*playmagnus*|*chesskingdom*|*socialchess*|*chessonline*|*chessfriends*|*chessuniverse*|*chessable*|*redhotpawn*|*com.woodchop.chess*|*com.hapticapps.chess*|*com.hapticapps.ctl*|*com.miniclip.chess*|*chessfusion*|*com.gravity.tfa*|com.apple|com.apple.*|*com.doo2h.chessdad*)
       return 0
@@ -54,6 +62,10 @@ is_blocked_id() {
   return 1
 }
 
+clear_state_files() {
+  rm -f "$USER_DATA/binding.plist" "$APP_SUPPORT/binding.plist" "$JB_PREFIX/usr/libexec/chessdad-binding.plist" 2>/dev/null || true
+}
+
 shell_fallback_resolve() {
   BEST_SCORE=0
   BEST_BID=""
@@ -64,15 +76,22 @@ shell_fallback_resolve() {
     [ -d "$ROOT" ] || continue
     for info in "$ROOT"/*/*.app/Info.plist "$ROOT"/*.app/Info.plist; do
       [ -f "$info" ] || continue
+      LINFO="$(printf '%s' "$info" | tr '[:upper:]' '[:lower:]')"
+      case "$LINFO" in
+        *9382a3fc-efb8-4307-9c3b-36facba48acf*) continue ;;
+      esac
       BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info" 2>/dev/null || true)"
       EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$info" 2>/dev/null || true)"
       [ -n "$BID" ] || continue
-      if is_blocked_id "$BID" || is_blocked_id "$EXE"; then
+      if is_blocked_id "$BID"; then
         continue
       fi
       LB="$(printf '%s' "$BID" | tr '[:upper:]' '[:lower:]')"
       NB="$(printf '%s' "$LB" | tr -cd 'a-z0-9')"
       NE="$(printf '%s' "$EXE" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
+      case "$NE" in
+        *lichess*|*chess24*|*playmagnus*|*chesskingdom*|*socialchess*|*chessonline*|*chessfriends*|*chessuniverse*|*redhotpawn*|*chessable*|*chessfusion*) continue ;;
+      esac
       SCORE=0
       case "$LB" in
         com.chessairumble.app|com.chessairumble) SCORE=100 ;;
@@ -94,7 +113,7 @@ shell_fallback_resolve() {
   if [ "$BEST_SCORE" -ge 35 ] && [ -n "$BEST_BID" ]; then
     printf 'bind|%s|%s|0\n' "$BEST_BID" "$BEST_EXE"
   else
-    printf 'keep|com.chessairumble.app||0\n'
+    printf 'disable|com.doo2h.chessdad.disabled||0\n'
   fi
 }
 
@@ -109,18 +128,23 @@ fi
 ACTION="$(printf '%s' "$RESOLVED" | cut -d'|' -f1)"
 BID="$(printf '%s' "$RESOLVED" | cut -d'|' -f2)"
 EXE="$(printf '%s' "$RESOLVED" | cut -d'|' -f3)"
-MANUAL_INT="$(printf '%s' "$RESOLVED" | cut -d'|' -f4)"
-MANUAL_XML="<false/>"
-[ "$MANUAL_INT" = "1" ] && MANUAL_XML="<true/>"
+MANUAL="$(printf '%s' "$RESOLVED" | cut -d'|' -f4)"
 
-if [ "$ACTION" = "bind" ] && is_blocked_id "$BID"; then
-  echo "[ChessDaD] Refused blocked bundle ID: $BID" >&2
-  exit 1
+# Final safety gate: never write a blocked or non-reverse-DNS bundle ID.
+if [ "$ACTION" = "bind" ] || [ "$ACTION" = "keep" ]; then
+  if is_blocked_id "$BID"; then
+    ACTION="disable"
+    BID="com.doo2h.chessdad.disabled"
+    EXE=""
+    MANUAL="0"
+  fi
 fi
 
 write_state_file() {
   SBID="$(xml_escape "$1")"
   SEXE="$(xml_escape "$2")"
+  MANUAL_XML="<false/>"
+  [ "$MANUAL" = "1" ] && MANUAL_XML="<true/>"
   STATE_XML="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
 <plist version=\"1.0\">
@@ -133,7 +157,7 @@ write_state_file() {
 	$MANUAL_XML
 </dict>
 </plist>"
-  for CANDIDATE in     "$USER_DATA/binding.plist"     "$APP_SUPPORT/binding.plist"     "$JB_PREFIX/usr/libexec/chessdad-binding.plist"; do
+  for CANDIDATE in "$USER_DATA/binding.plist" "$APP_SUPPORT/binding.plist" "$JB_PREFIX/usr/libexec/chessdad-binding.plist"; do
     if atomic_write "$CANDIDATE" "$STATE_XML"; then
       WRITTEN_STATE="$CANDIDATE"
       return 0
@@ -168,6 +192,7 @@ if [ "$ACTION" = "bind" ] && [ -n "$BID" ]; then
   if write_state_file "$BID" "$EXE"; then STATE_OK=1; fi
   if write_filter_file "$BID"; then FILTER_OK=1; fi
 elif [ "$ACTION" = "disable" ]; then
+  clear_state_files
   if write_filter_file "com.doo2h.chessdad.disabled"; then FILTER_OK=1; fi
   echo "[ChessDaD] No supported chess application was found."
 elif [ "$ACTION" = "keep" ] && [ -n "$BID" ]; then

@@ -8,8 +8,39 @@ static NSString *CDPrefsPath(void) {
     return jbroot(@"/var/mobile/Library/Preferences/com.doo2h.chessdad.plist");
 }
 
+static NSString *CDUserDataPrefsPath(void) {
+    return jbroot(@"/var/mobile/Library/ChessDaD/prefs.plist");
+}
+
 static NSString *CDSharedMirrorPath(void) {
     return jbroot(@"/Library/Application Support/ChessDaD/prefs.plist");
+}
+
+static NSDictionary *CDReadNewestPrefs(void) {
+    NSDictionary *best = nil;
+    NSTimeInterval bestTime = -1.0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in @[CDPrefsPath(), CDUserDataPrefsPath(), CDSharedMirrorPath()]) {
+        @try {
+            NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
+            if (![d isKindOfClass:[NSDictionary class]] || !d.count) continue;
+            NSTimeInterval ts = 0;
+            id mod = d[@"_modifiedAt"];
+            if ([mod isKindOfClass:[NSNumber class]]) {
+                ts = [mod doubleValue];
+            } else {
+                NSDate *m = [fm attributesOfItemAtPath:path error:nil][NSFileModificationDate];
+                if ([m isKindOfClass:[NSDate class]]) ts = m.timeIntervalSince1970;
+            }
+            if (!best || ts > bestTime) {
+                best = d;
+                bestTime = ts;
+            }
+        } @catch (NSException *e) {
+            (void)e;
+        }
+    }
+    return best;
 }
 
 @interface CDRootListController ()
@@ -66,8 +97,7 @@ static NSString *CDSharedMirrorPath(void) {
 }
 
 - (id)readPreferenceValue:(PSSpecifier *)specifier {
-    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:CDPrefsPath()];
-    if (!prefs) prefs = [NSDictionary dictionaryWithContentsOfFile:CDSharedMirrorPath()];
+    NSDictionary *prefs = CDReadNewestPrefs();
     NSString *key = [specifier propertyForKey:@"key"];
     if (key && prefs[key] != nil) {
         return prefs[key];
@@ -79,17 +109,16 @@ static NSString *CDSharedMirrorPath(void) {
     NSString *key = [specifier propertyForKey:@"key"];
     if (!key) return;
 
-    NSMutableDictionary *prefs = [NSMutableDictionary dictionaryWithContentsOfFile:CDPrefsPath()];
-    if (!prefs) prefs = [NSMutableDictionary dictionaryWithContentsOfFile:CDSharedMirrorPath()];
-    if (!prefs) prefs = [NSMutableDictionary dictionary];
+    NSMutableDictionary *prefs = [CDReadNewestPrefs() mutableCopy] ?: [NSMutableDictionary dictionary];
     prefs[key] = value;
+    prefs[@"_modifiedAt"] = @([[NSDate date] timeIntervalSince1970]);
 
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
                                                               format:NSPropertyListBinaryFormat_v1_0
                                                              options:0
                                                                error:nil];
     if (data) {
-        for (NSString *path in @[CDPrefsPath(), CDSharedMirrorPath()]) {
+        for (NSString *path in @[CDPrefsPath(), CDUserDataPrefsPath(), CDSharedMirrorPath()]) {
             NSString *dir = [path stringByDeletingLastPathComponent];
             [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
             [data writeToFile:path atomically:YES];
@@ -101,7 +130,7 @@ static NSString *CDSharedMirrorPath(void) {
 - (void)triggerRecalibrate:(PSSpecifier *)specifier {
     notify_post("com.doo2h.chessdad/recalibrate");
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"ChessDaD"
-                                                                message:@"تم إرسال طلب إعادة المعايرة إلى ChessAIRumble.\nRecalibration signal sent to ChessAIRumble."
+                                                                message:@"تم إرسال طلب إعادة المعايرة إلى التطبيق المستهدف.\nRecalibration signal sent to the target app."
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];

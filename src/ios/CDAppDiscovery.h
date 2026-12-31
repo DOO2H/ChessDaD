@@ -18,8 +18,10 @@
 + (instancetype)discoveryWithJailbreakRoot:(NSString *)jbRoot applicationRoot:(NSString *)applicationRoot;
 - (BOOL)isAutomatic;
 
++ (BOOL)isValidReverseDNSBundleID:(NSString *)bundleID;
 + (BOOL)isBlockedBundleID:(NSString *)bundleID;
 + (BOOL)isBlockedBundleID:(NSString *)bundleID executable:(NSString *)executable;
++ (BOOL)isBlockedAppAtPath:(NSString *)appPath info:(NSDictionary *)info;
 + (NSInteger)scoreForBundleID:(NSString *)bundleID executable:(NSString *)executable;
 + (BOOL)isRuntimeTarget:(NSString *)bundleID executable:(NSString *)executable filter:(NSDictionary *)filter;
 + (BOOL)isRuntimeTarget:(NSString *)bundleID executable:(NSString *)executable filter:(NSDictionary *)filter state:(NSDictionary *)state;

@@ -55,10 +55,19 @@ bool validateNNUEFile(const std::string& path, std::string& errOut) {
         errOut = "Cannot open NNUE file (" + std::string(std::strerror(errno)) + "): " + path;
         return false;
     }
-    char hdr[16] = {};
-    in.read(hdr, sizeof(hdr));
+    unsigned char hdr[16] = {};
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
     if (in.gcount() < (std::streamsize)sizeof(hdr)) {
         errOut = "Failed to read NNUE header: " + path;
+        return false;
+    }
+    uint32_t ver = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+    constexpr uint32_t kStockfish19NNUEVersion = 0x6A448AFAu;
+    if (ver != kStockfish19NNUEVersion) {
+        std::ostringstream oss;
+        oss << "Incompatible or corrupt NNUE header (got 0x" << std::hex << ver
+            << ", expected 0x" << kStockfish19NNUEVersion << "): " << path;
+        errOut = oss.str();
         return false;
     }
     return true;
@@ -121,7 +130,7 @@ bool StockfishWrapper::initialize(const std::string& nnuePath) {
 
     try {
         std::filesystem::path filePath(nnuePath);
-        impl_->engine = std::make_unique<Stockfish::Engine>(std::optional<std::filesystem::path>(filePath));
+        impl_->engine = std::make_unique<Stockfish::Engine>(std::optional<std::filesystem::path>(filePath.parent_path()));
         impl_->engine->set_on_iter([](const auto&) {});
         impl_->engine->set_on_update_no_moves([](const auto&) {});
         impl_->engine->set_on_start([]() {});

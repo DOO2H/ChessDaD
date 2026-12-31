@@ -71,7 +71,7 @@ jobs:
             TARGET_TRIPLE="${ARCH}-apple-ios15.0"
             SIMD_FLAGS="-DUSE_NEON=8"
             if [ "$ARCH" = "arm64e" ]; then
-              SIMD_FLAGS="-mcpu=apple-a15 -DUSE_NEON=8 -DUSE_NEON_DOTPROD"
+              SIMD_FLAGS="-DUSE_NEON=8"
             fi
             for f in $SF_FILES; do
               "$CXX_BIN" -target "$TARGET_TRIPLE" -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 \

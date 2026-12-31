@@ -53,9 +53,13 @@ jobs:
 
           for ARCH in arm64 arm64e; do
             echo "==> Compiling Stockfish 19 ($ARCH)..."
+            SIMD_FLAGS="-DUSE_NEON=8"
+            if [ "$ARCH" = "arm64e" ]; then
+              SIMD_FLAGS="-DUSE_NEON=8 -DUSE_NEON_DOTPROD"
+            fi
             for f in $SF_FILES; do
               "$CXX_BIN" -arch "$ARCH" -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 \
-                -std=c++17 -O3 -DNDEBUG -DIS_64BIT -DUSE_NEON=8 -DUSE_NEON_DOTPROD \
+                -std=c++17 -O3 -DNDEBUG -DIS_64BIT $SIMD_FLAGS \
                 -DNNUE_EMBEDDING_OFF -fno-exceptions -fPIC \
                 -I"$SF_SRC" -c "$SF_SRC/$f" -o "$OUT_DIR/$ARCH/$f.o" &
             done

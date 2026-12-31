@@ -1,0 +1,70 @@
+BLUNDER TEST Skill 3 game=1 color=white candidate=f4b4 severity=3 drop=996 before-move=1
+GAME Skill 3 #1 ChessDaD=white result=W plies=70 end=decisive evaluation injected=1
+BLUNDER TEST Skill 3 game=2 color=black candidate=g5c5 severity=3 drop=1100 before-move=1
+GAME Skill 3 #2 ChessDaD=black result=W plies=69 end=decisive evaluation injected=1
+BLUNDER TEST Skill 3 game=3 color=white candidate=f4d4 severity=3 drop=1042 before-move=1
+GAME Skill 3 #3 ChessDaD=white result=W plies=60 end=decisive evaluation injected=1
+BLUNDER TEST Skill 3 game=4 color=black candidate=f5b5 severity=3 drop=1293 before-move=1
+GAME Skill 3 #4 ChessDaD=black result=W plies=55 end=decisive evaluation injected=1
+BLUNDER TEST Skill 3 game=5 color=white candidate=g4c4 severity=3 drop=1316 before-move=1
+GAME Skill 3 #5 ChessDaD=white result=W plies=60 end=decisive evaluation injected=1
+BLUNDER TEST Skill 3 game=6 color=black candidate=f5d5 severity=3 drop=1361 before-move=1
+GAME Skill 3 #6 ChessDaD=black result=W plies=47 end=decisive evaluation injected=1
+SUMMARY | Skill 3 | W=6 D=0 L=0 | frames=379 | squares=24256/24256 | exact=379/379 | misread=0 refused=0 turnErrors=0 | latencyMs=105.93 visionMs=10.78 | arabic=180/180 multipv=180/180 | blunders=6/6 falseWarnings=0/6 | adjudicated=6 errors=0
+exit=0
+BLUNDER TEST Skill 10 game=1 color=white candidate=f4b4 severity=3 drop=996 before-move=1
+GAME Skill 10 #1 ChessDaD=white result=D plies=100 end=ply limit material adjudication injected=1
+BLUNDER TEST Skill 10 game=2 color=black candidate=g5c5 severity=3 drop=1100 before-move=1
+GAME Skill 10 #2 ChessDaD=black result=W plies=81 end=decisive evaluation injected=1
+BLUNDER TEST Skill 10 game=3 color=white candidate=f4d4 severity=3 drop=1052 before-move=1
+GAME Skill 10 #3 ChessDaD=white result=D plies=100 end=ply limit material adjudication injected=1
+BLUNDER TEST Skill 10 game=4 color=black candidate=f5b5 severity=3 drop=1307 before-move=1
+GAME Skill 10 #4 ChessDaD=black result=W plies=100 end=ply limit material adjudication injected=1
+BLUNDER TEST Skill 10 game=5 color=white candidate=g4c4 severity=3 drop=1317 before-move=1
+GAME Skill 10 #5 ChessDaD=white result=W plies=100 end=ply limit material adjudication injected=1
+BLUNDER TEST Skill 10 game=6 color=black candidate=f5d5 severity=3 drop=1361 before-move=1
+GAME Skill 10 #6 ChessDaD=black result=W plies=100 end=ply limit material adjudication injected=1
+SUMMARY | Skill 10 | W=4 D=2 L=0 | frames=594 | squares=38016/38016 | exact=594/594 | misread=0 refused=0 turnErrors=0 | latencyMs=104.64 visionMs=10.34 | arabic=286/286 multipv=286/286 | blunders=6/6 falseWarnings=0/6 | adjudicated=6 errors=0
+exit=0
+BLUNDER TEST UCI_Elo 2000 game=1 color=white candidate=f4b4 severity=3 drop=1012 before-move=1
+GAME UCI_Elo 2000 #1 ChessDaD=white result=W plies=94 end=decisive evaluation injected=1
+BLUNDER TEST UCI_Elo 2000 game=2 color=black candidate=g5c5 severity=3 drop=1100 before-move=1
+GAME UCI_Elo 2000 #2 ChessDaD=black result=W plies=55 end=decisive evaluation injected=1
+BLUNDER TEST UCI_Elo 2000 game=3 color=white candidate=f4d4 severity=3 drop=1052 before-move=1
+GAME UCI_Elo 2000 #3 ChessDaD=white result=W plies=76 end=decisive evaluation injected=1
+BLUNDER TEST UCI_Elo 2000 game=4 color=black candidate=f5b5 severity=3 drop=1307 before-move=1
+GAME UCI_Elo 2000 #4 ChessDaD=black result=W plies=69 end=decisive evaluation injected=1
+BLUNDER TEST UCI_Elo 2000 game=5 color=white candidate=g4c4 severity=3 drop=1316 before-move=1
+GAME UCI_Elo 2000 #5 ChessDaD=white result=W plies=100 end=ply limit material adjudication injected=1
+BLUNDER TEST UCI_Elo 2000 game=6 color=black candidate=f5d5 severity=3 drop=1361 before-move=1
+GAME UCI_Elo 2000 #6 ChessDaD=black result=W plies=65 end=decisive evaluation injected=1
+SUMMARY | UCI_Elo 2000 | W=6 D=0 L=0 | frames=476 | squares=30464/30464 | exact=476/476 | misread=0 refused=0 turnErrors=0 | latencyMs=105.77 visionMs=10.56 | arabic=228/228 multipv=228/228 | blunders=6/6 falseWarnings=0/6 | adjudicated=6 errors=0
+exit=0
+BLUNDER TEST UCI_Elo 2500 game=1 color=white candidate=f4b4 severity=3 drop=996 before-move=1
+GAME UCI_Elo 2500 #1 ChessDaD=white result=D plies=100 end=ply limit material adjudication injected=1
+BLUNDER TEST UCI_Elo 2500 game=2 color=black candidate=g5c5 severity=3 drop=1045 before-move=1
+GAME UCI_Elo 2500 #2 ChessDaD=black result=W plies=69 end=decisive evaluation injected=1
+BLUNDER TEST UCI_Elo 2500 game=3 color=white candidate=f4d4 severity=3 drop=1052 before-move=1
+GAME UCI_Elo 2500 #3 ChessDaD=white result=W plies=86 end=decisive evaluation injected=1
+BLUNDER TEST UCI_Elo 2500 game=4 color=black candidate=f5b5 severity=3 drop=1303 before-move=1
+GAME UCI_Elo 2500 #4 ChessDaD=black result=W plies=81 end=decisive evaluation injected=1
+BLUNDER TEST UCI_Elo 2500 game=5 color=white candidate=g4c4 severity=3 drop=1317 before-move=1
+GAME UCI_Elo 2500 #5 ChessDaD=white result=W plies=66 end=decisive evaluation injected=1
+BLUNDER TEST UCI_Elo 2500 game=6 color=black candidate=f5d5 severity=3 drop=1361 before-move=1
+GAME UCI_Elo 2500 #6 ChessDaD=black result=W plies=55 end=decisive evaluation injected=1
+SUMMARY | UCI_Elo 2500 | W=5 D=1 L=0 | frames=474 | squares=30336/30336 | exact=474/474 | misread=0 refused=0 turnErrors=0 | latencyMs=104.93 visionMs=10.70 | arabic=227/227 multipv=227/227 | blunders=6/6 falseWarnings=0/6 | adjudicated=6 errors=0
+exit=0
+BLUNDER TEST Full strength game=1 color=white candidate=f4b4 severity=3 drop=996 before-move=1
+GAME Full strength #1 ChessDaD=white result=L plies=56 end=checkmate injected=1
+BLUNDER TEST Full strength game=2 color=black candidate=g5c5 severity=3 drop=1100 before-move=1
+GAME Full strength #2 ChessDaD=black result=D plies=100 end=ply limit material adjudication injected=1
+BLUNDER TEST Full strength game=3 color=white candidate=f4d4 severity=3 drop=1042 before-move=1
+GAME Full strength #3 ChessDaD=white result=D plies=100 end=ply limit material adjudication injected=1
+BLUNDER TEST Full strength game=4 color=black candidate=f5b5 severity=3 drop=1293 before-move=1
+GAME Full strength #4 ChessDaD=black result=D plies=100 end=ply limit material adjudication injected=1
+BLUNDER TEST Full strength game=5 color=white candidate=g4c4 severity=3 drop=1317 before-move=1
+GAME Full strength #5 ChessDaD=white result=D plies=100 end=ply limit material adjudication injected=1
+BLUNDER TEST Full strength game=6 color=black candidate=f5d5 severity=3 drop=1361 before-move=1
+GAME Full strength #6 ChessDaD=black result=D plies=83 end=repetition injected=1
+SUMMARY | Full strength | W=0 D=5 L=1 | frames=551 | squares=35264/35264 | exact=551/551 | misread=0 refused=0 turnErrors=0 | latencyMs=104.33 visionMs=10.57 | arabic=264/264 multipv=264/264 | blunders=6/6 falseWarnings=0/6 | adjudicated=4 errors=0
+exit=0

@@ -81,5 +81,19 @@ These tests ran on Linux x86-64. Synthetic tests use rendered images; the additi
 
 See the tests directory for the test programs. The two original screenshots are in tests/real.
 
+### Closed-loop games / اختبار المباريات الكامل
+
+Frames were reconstructed from sprites and UI elements in the real screenshots. See [details and reproduction steps](tests/E2E_RESULTS.md).
+
+| Opponent | W/D/L | Correct squares | Exact boards | Avg latency (ms) | Blunders warned | Adjudicated games |
+|---|---|---|---|---|---|---|
+| Skill 3 | 6/0/0 | 24256/24256 | 379/379 | 105.93 | 6/6 | 6 |
+| Skill 10 | 4/2/0 | 38016/38016 | 594/594 | 104.64 | 6/6 | 6 |
+| UCI_Elo 2000 | 6/0/0 | 30464/30464 | 476/476 | 105.77 | 6/6 | 6 |
+| UCI_Elo 2500 | 5/1/0 | 30336/30336 | 474/474 | 104.93 | 6/6 | 6 |
+| Full strength | 0/5/1 | 35264/35264 | 551/551 | 104.33 | 6/6 | 4 |
+
+No frame was misread or refused. جميع المربعات والوضعيات في هذا الاختبار قُرئت بشكل صحيح.
+
 ## 📄 License
 Stockfish 19 is licensed under GPLv3. ChessDaD is open-source under GPLv3.

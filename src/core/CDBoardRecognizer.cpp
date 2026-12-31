@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <sstream>
+#include <vector>
 
 namespace chessdad {
 
@@ -81,16 +82,40 @@ float l1SimilarityRGB(const SquarePatch& a, const SquarePatch& b) {
 
 SquarePatch synthesizeOppositeBg(const SquarePatch& srcWithPiece, const SquarePatch& srcEmptyBg, const SquarePatch& dstEmptyBg) {
     SquarePatch out = dstEmptyBg;
-    for (int i = 0; i < SquarePatch::kPixels; ++i) {
-        float dr = std::fabs(srcWithPiece.rgb[i * 3 + 0] - srcEmptyBg.rgb[i * 3 + 0]);
-        float dg = std::fabs(srcWithPiece.rgb[i * 3 + 1] - srcEmptyBg.rgb[i * 3 + 1]);
-        float db = std::fabs(srcWithPiece.rgb[i * 3 + 2] - srcEmptyBg.rgb[i * 3 + 2]);
-        float delta = (dr + dg + db) / 3.0f;
-        // Soft alpha matte based on difference from background
-        float alpha = std::clamp((delta - 0.05f) / 0.14f, 0.0f, 1.0f);
-        for (int c = 0; c < 3; ++c) {
-            out.rgb[i * 3 + c] = alpha * srcWithPiece.rgb[i * 3 + c] + (1.0f - alpha) * dstEmptyBg.rgb[i * 3 + c];
+    constexpr int D=SquarePatch::kDim;
+    constexpr int N=SquarePatch::kPixels;
+    std::array<float,N> delta{};
+    for(int i=0;i<N;++i) {
+        float d=0;
+        for(int c=0;c<3;++c)d+=std::fabs(srcWithPiece.rgb[i*3+c]-srcEmptyBg.rgb[i*3+c]);
+        delta[i]=d/3.f;
+    }
+    // Only pixels connected to the outside are background. White pieces on light
+    // squares contain interior pixels very similar to the background colour.
+    std::array<bool,N> outside{};
+    std::array<int,N> queue{};
+    int head=0,tail=0;
+    auto visit=[&](int i) {
+        if(!outside[i]&&delta[i]<.09f) {
+            outside[i]=true;
+            queue[tail++]=i;
         }
+    };
+    for(int k=0;k<D;++k) {
+        visit(k);visit((D-1)*D+k);visit(k*D);visit(k*D+D-1);
+    }
+    while(head<tail) {
+        int i=queue[head++],x=i%D,y=i/D;
+        if(x>0)visit(i-1);
+        if(x<D-1)visit(i+1);
+        if(y>0)visit(i-D);
+        if(y<D-1)visit(i+D);
+    }
+    for(int i=0;i<N;++i) {
+        float alpha=std::clamp((delta[i]-.05f)/.14f,0.f,1.f);
+        if(!outside[i])alpha=1.f;
+        for(int c=0;c<3;++c)
+            out.rgb[i*3+c]=alpha*srcWithPiece.rgb[i*3+c]+(1.f-alpha)*dstEmptyBg.rgb[i*3+c];
     }
     computePatchFeatures(out);
     return out;
@@ -133,6 +158,57 @@ bool plausibleEmptyColour(const SquarePatch& obs,const SquarePatch& expected) {
         if(patchColourDistance(o,mixed)<.055f)return true;
     }
     return false;
+}
+
+PatchRGB patchBorderColour(const SquarePatch& p) {
+    constexpr int D=SquarePatch::kDim;
+    PatchRGB out{};
+    for(int c=0;c<3;++c) {
+        std::vector<float> v;
+        for(int k=0;k<D;++k) {
+            v.push_back(p.rgb[k*3+c]);
+            v.push_back(p.rgb[((D-1)*D+k)*3+c]);
+            v.push_back(p.rgb[(k*D)*3+c]);
+            v.push_back(p.rgb[(k*D+D-1)*3+c]);
+        }
+        std::nth_element(v.begin(),v.begin()+v.size()/2,v.end());
+        out[c]=v[v.size()/2];
+    }
+    return out;
+}
+
+// Replace a translucent square highlight with the colour learned at calibration.
+// This makes highlighted pieces, including pieces whose opposite-background template
+// was synthesized from the starting position, comparable with normal templates.
+SquarePatch normalizeHighlightedPatch(const SquarePatch& obs,const PatchRGB& from,const PatchRGB& to,float threshold) {
+    SquarePatch out=obs;
+    for(int i=0;i<SquarePatch::kPixels;++i) {
+        PatchRGB q{obs.rgb[i*3],obs.rgb[i*3+1],obs.rgb[i*3+2]};
+        float d=patchColourDistance(q,from);
+        if(d<=threshold*.5f) {
+            for(int c=0;c<3;++c)out.rgb[i*3+c]=to[c];
+        } else if(d<threshold) {
+            float w=(threshold-d)/(threshold*.5f);
+            for(int c=0;c<3;++c)
+                out.rgb[i*3+c]=std::clamp(q[c]+w*(to[c]-from[c]),0.f,1.f);
+        }
+    }
+    computePatchFeatures(out);
+    return out;
+}
+
+float patchMatchScore(const SquarePatch& obs,const SquarePatch& tmpl,int pi) {
+    float rgbSim=l1SimilarityRGB(obs,tmpl);
+    float rgbZNCC=znccFloat(obs.rgb.data(),tmpl.rgb.data(),SquarePatch::kPixels*3);
+    float gradZNCC=znccFloat(obs.grad.data(),tmpl.grad.data(),SquarePatch::kPixels);
+    float energyDiff=std::fabs(obs.gradEnergy-tmpl.gradEnergy);
+    if(pi==0) {
+        float emptyGradSim=std::max(0.0f,1.0f-energyDiff*8.0f);
+        if(obs.gradEnergy<tmpl.gradEnergy+0.035f)
+            return 0.20f*rgbSim+0.80f*emptyGradSim+0.15f;
+        return 0.45f*rgbSim+0.55f*emptyGradSim-0.25f;
+    }
+    return 0.40f*rgbSim+0.30f*rgbZNCC+0.30f*gradZNCC-0.15f*energyDiff;
 }
 
 } // namespace
@@ -372,40 +448,57 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
             int sc = isLightSquare(f, r) ? 1 : 0;
             SquarePatch obs = extractSquarePatch(img, rect, f, r, cal.whiteAtBottom);
 
-            // Empty square fast check via gradient energy + RGB similarity
             float bestScore = -1e9f;
             float secondScore = -1e9f;
             int bestPiece = 0;
 
-            for (int pi = 0; pi < 13; ++pi) {
-                if (!cal.hasTemplate[pi][sc]) continue;
-                const SquarePatch& tmpl = cal.templates[pi][sc];
-
-                float rgbSim  = l1SimilarityRGB(obs, tmpl);
-                float rgbZNCC = znccFloat(obs.rgb.data(), tmpl.rgb.data(), SquarePatch::kPixels * 3);
-                float gradZNCC = znccFloat(obs.grad.data(), tmpl.grad.data(), SquarePatch::kPixels);
-                float energyDiff = std::fabs(obs.gradEnergy - tmpl.gradEnergy);
-
-                float score = 0.0f;
-                if (pi == 0) {
-                    // Empty square has near-zero internal gradient energy even when highlighted (yellow/green tint)
-                    float emptyGradSim = std::max(0.0f, 1.0f - energyDiff * 8.0f);
-                    if (obs.gradEnergy < tmpl.gradEnergy + 0.035f) {
-                        score = 0.20f * rgbSim + 0.80f * emptyGradSim + 0.15f;
+            auto classify = [&](const SquarePatch& patch, bool adjustTemplates, const PatchRGB& observedBg) {
+                float best=-1e9f,second=-1e9f;
+                int winner=0;
+                for(int pi=0;pi<13;++pi) {
+                    if(!cal.hasTemplate[pi][sc])continue;
+                    float score;
+                    if(!adjustTemplates) {
+                        score=patchMatchScore(patch,cal.templates[pi][sc],pi);
                     } else {
-                        score = 0.45f * rgbSim + 0.55f * emptyGradSim - 0.25f;
+                        const auto& empty=cal.templates[0][sc];
+                        PatchRGB learned=patchBorderColour(empty);
+                        SquarePatch adjusted=normalizeHighlightedPatch(cal.templates[pi][sc],learned,observedBg,.16f);
+                        score=patchMatchScore(patch,adjusted,pi);
                     }
-                } else {
-                    // Piece: combine RGB L1, RGB ZNCC (invariant to uniform highlight tint), and gradient ZNCC (shape!)
-                    score = 0.40f * rgbSim + 0.30f * rgbZNCC + 0.30f * gradZNCC - 0.15f * energyDiff;
+                    if(score>best) {
+                        second=best;best=score;winner=pi;
+                    } else if(score>second)second=score;
                 }
+                bestScore=best;secondScore=second;bestPiece=winner;
+            };
+            PatchRGB unused{};
+            classify(obs,false,unused);
 
-                if (score > bestScore) {
-                    secondScore = bestScore;
-                    bestScore = score;
-                    bestPiece = pi;
-                } else if (score > secondScore) {
-                    secondScore = score;
+            if(bestScore<.88f || bestScore-secondScore<.04f) {
+                PatchRGB observedBg=patchBorderColour(obs);
+                PatchRGB learnedBg=patchBorderColour(cal.templates[0][sc]);
+                if(patchColourDistance(observedBg,learnedBg)>.045f &&
+                   plausibleEmptyColour(obs,cal.templates[0][sc])) {
+                    float originalBest=bestScore,originalSecond=secondScore;
+                    int originalPiece=bestPiece;
+                    SquarePatch normalized=normalizeHighlightedPatch(obs,observedBg,learnedBg,.16f);
+                    classify(normalized,false,unused);
+
+                    // Also render learned templates onto the highlighted background.
+                    // Border pixels can blend the piece and the background; this second
+                    // comparison preserves the piece's original colours.
+                    float nBest=bestScore,nSecond=secondScore;
+                    int nPiece=bestPiece;
+                    if(nBest<.80f || nBest-nSecond<.025f) {
+                        classify(obs,true,observedBg);
+                        if(nBest>=bestScore) {
+                            bestScore=nBest;secondScore=nSecond;bestPiece=nPiece;
+                        }
+                    }
+                    if(originalBest>bestScore) {
+                        bestScore=originalBest;secondScore=originalSecond;bestPiece=originalPiece;
+                    }
                 }
             }
 

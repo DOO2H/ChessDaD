@@ -360,15 +360,30 @@ static NSArray<NSString *> *_discoveredList;
     NSString *exe=[value isKindOfClass:[NSString class]]?value:[b.executablePath lastPathComponent];
     if([CDAppDiscovery isBlockedBundleID:bid?:@"" executable:exe?:@""])return NO;
 #ifdef __APPLE__
+    auto readPlist=^NSDictionary *(NSString *p) {
+        NSData *d=[NSData dataWithContentsOfFile:p];
+        if(!d)return nil;
+        id obj=[NSPropertyListSerialization propertyListWithData:d
+            options:NSPropertyListImmutable format:NULL error:NULL];
+        return [obj isKindOfClass:[NSDictionary class]]?(NSDictionary *)obj:nil;
+    };
     NSString *path=jbroot(@"/Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist");
-    NSData *filterData=[NSData dataWithContentsOfFile:path];
-    id parsed=filterData?[NSPropertyListSerialization propertyListWithData:filterData
-        options:NSPropertyListImmutable format:NULL error:NULL]:nil;
-    NSDictionary *filter=[parsed isKindOfClass:[NSDictionary class]]?(NSDictionary *)parsed:nil;
-    if(!filter&&[[NSFileManager defaultManager] isReadableFileAtPath:path])return NO;
-    return [CDAppDiscovery isRuntimeTarget:bid executable:exe filter:filter];
+    NSDictionary *filter=readPlist(path);
+    NSDictionary *state=nil;
+    for(NSString *rel in @[@"/var/mobile/Library/ChessDaD/binding.plist",
+                           @"/Library/Application Support/ChessDaD/binding.plist",
+                           @"/usr/libexec/chessdad-binding.plist"]) {
+        NSDictionary *cand=readPlist(jbroot(rel));
+        if(cand&&[[cand objectForKey:@"BundleID"] isKindOfClass:[NSString class]]&&
+           [(NSString *)[cand objectForKey:@"BundleID"] length]>0) {
+            state=cand;
+            break;
+        }
+    }
+    if(!filter&&!state&&[[NSFileManager defaultManager] isReadableFileAtPath:path])return NO;
+    return [CDAppDiscovery isRuntimeTarget:bid executable:exe filter:filter state:state];
 #else
-    return [CDAppDiscovery isRuntimeTarget:bid executable:exe filter:nil];
+    return [CDAppDiscovery isRuntimeTarget:bid executable:exe filter:nil state:nil];
 #endif
 }
 

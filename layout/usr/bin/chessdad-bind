@@ -1,30 +1,195 @@
 #!/bin/sh
 # ChessDaD safe bundle binder for Dopamine roothide / rootless
-# Discovers the installed ChessAIRumble app's CFBundleIdentifier on-device,
-# refuses all online chess apps, and binds one supported chess application.
+# Identifies the target by CFBundleIdentifier (and CFBundleExecutable as secondary),
+# never the display name, refuses all online chess apps, and writes the filter
+# and state plists directly from the root shell with multi-location fallbacks.
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 JB_PREFIX="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PLIST_PATH="$JB_PREFIX/Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist"
 APP_SUPPORT="$JB_PREFIX/Library/Application Support/ChessDaD"
-
-mkdir -p "$APP_SUPPORT"
-chmod 0755 "$APP_SUPPORT" 2>/dev/null || true
-# Writable storage for calibration, preferences and optional diagnostics.
 USER_DATA="$JB_PREFIX/var/mobile/Library/ChessDaD"
-mkdir -p "$USER_DATA/diag"
-chown mobile:mobile "$USER_DATA" "$USER_DATA/diag" 2>/dev/null || chown 501:501 "$USER_DATA" "$USER_DATA/diag" 2>/dev/null || true
-chmod 0755 "$USER_DATA" "$USER_DATA/diag" 2>/dev/null || true
+HELPER="$JB_PREFIX/usr/libexec/chessdad-helper"
 
-# Preference directory: allow the mobile user to share settings between the app and Settings.
-chown mobile:mobile "$APP_SUPPORT" 2>/dev/null || chown 501:501 "$APP_SUPPORT" 2>/dev/null || true
-
+mkdir -p "$APP_SUPPORT" "$USER_DATA/diag" 2>/dev/null || true
+chmod 0755 "$APP_SUPPORT" "$USER_DATA" "$USER_DATA/diag" 2>/dev/null || true
+chown mobile:mobile "$APP_SUPPORT" "$USER_DATA" "$USER_DATA/diag" 2>/dev/null || chown 501:501 "$APP_SUPPORT" "$USER_DATA" "$USER_DATA/diag" 2>/dev/null || true
 chmod 0644 "$APP_SUPPORT"/*.nnue 2>/dev/null || true
 
-HELPER="$JB_PREFIX/usr/libexec/chessdad-helper"
-if [ ! -x "$HELPER" ]; then
-  echo "[ChessDaD] Helper not found: $HELPER" >&2
+xml_escape() {
+  printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+}
+
+atomic_write() {
+  TARGET="$1"
+  CONTENT="$2"
+  DIR="$(dirname "$TARGET")"
+  mkdir -p "$DIR" 2>/dev/null || true
+  TMP="$DIR/.chessdad-bind.$$.tmp"
+  if printf '%s\n' "$CONTENT" > "$TMP" 2>/dev/null && chmod 0644 "$TMP" 2>/dev/null && mv -f "$TMP" "$TARGET" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$TMP" 2>/dev/null || true
+  return 1
+}
+
+is_blocked_id() {
+  L="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  [ -n "$L" ] || return 0
+  case "$L" in
+    com.chess.*|*chess.com*|*lichess*|*chess24*|*playmagnus*|*chesskingdom*|*socialchess*|*chessonline*|*chessfriends*|*chessuniverse*|*chessable*|*redhotpawn*|*com.woodchop.chess*|*com.hapticapps.chess*|*com.hapticapps.ctl*|*com.miniclip.chess*|*chessfusion*|*com.gravity.tfa*|com.apple|com.apple.*|*com.doo2h.chessdad*)
+      return 0
+      ;;
+  esac
+  N="$(printf '%s' "$L" | tr -cd 'a-z0-9')"
+  case "$N" in
+    *chess*online*|*chess*multiplayer*|*chess*pvp*|*rumble*online*|*rumble*multiplayer*|*rumble*pvp*)
+      return 0
+      ;;
+  esac
+  case "$L:$N" in
+    *com.gravity.*:*chess*) return 0 ;;
+  esac
+  return 1
+}
+
+shell_fallback_resolve() {
+  BEST_SCORE=0
+  BEST_BID=""
+  BEST_EXE=""
+  APP_ROOTS="/var/containers/Bundle/Application $JB_PREFIX/var/containers/Bundle/Application"
+  [ -n "${CHESSDAD_APP_ROOT:-}" ] && APP_ROOTS="$CHESSDAD_APP_ROOT/var/containers/Bundle/Application"
+  for ROOT in $APP_ROOTS; do
+    [ -d "$ROOT" ] || continue
+    for info in "$ROOT"/*/*.app/Info.plist "$ROOT"/*.app/Info.plist; do
+      [ -f "$info" ] || continue
+      BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info" 2>/dev/null || true)"
+      EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$info" 2>/dev/null || true)"
+      [ -n "$BID" ] || continue
+      if is_blocked_id "$BID" || is_blocked_id "$EXE"; then
+        continue
+      fi
+      LB="$(printf '%s' "$BID" | tr '[:upper:]' '[:lower:]')"
+      NB="$(printf '%s' "$LB" | tr -cd 'a-z0-9')"
+      NE="$(printf '%s' "$EXE" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
+      SCORE=0
+      case "$LB" in
+        com.chessairumble.app|com.chessairumble) SCORE=100 ;;
+      esac
+      [ "$SCORE" -eq 0 ] && [ "$NE" = "chessairumble" ] && SCORE=90
+      [ "$SCORE" -eq 0 ] && case "$NB" in *chessairumble*) SCORE=85 ;; esac
+      [ "$SCORE" -eq 0 ] && case "$NE" in *chessairumble*) SCORE=80 ;; esac
+      [ "$SCORE" -eq 0 ] && case "$NB" in *chess*rumble*|*rumble*chess*) SCORE=75 ;; esac
+      [ "$SCORE" -eq 0 ] && case "$NE" in *chess*rumble*|*rumble*chess*) SCORE=70 ;; esac
+      [ "$SCORE" -eq 0 ] && case "$NB" in *chess*) SCORE=40 ;; esac
+      [ "$SCORE" -eq 0 ] && case "$NE" in *chess*) SCORE=35 ;; esac
+      if [ "$SCORE" -gt "$BEST_SCORE" ]; then
+        BEST_SCORE="$SCORE"
+        BEST_BID="$BID"
+        BEST_EXE="$EXE"
+      fi
+    done
+  done
+  if [ "$BEST_SCORE" -ge 35 ] && [ -n "$BEST_BID" ]; then
+    printf 'bind|%s|%s|0\n' "$BEST_BID" "$BEST_EXE"
+  else
+    printf 'keep|com.chessairumble.app||0\n'
+  fi
+}
+
+RESOLVED=""
+if [ -x "$HELPER" ]; then
+  RESOLVED="$("$HELPER" resolve 2>/dev/null || true)"
+fi
+if [ -z "$RESOLVED" ]; then
+  RESOLVED="$(shell_fallback_resolve)"
+fi
+
+ACTION="$(printf '%s' "$RESOLVED" | cut -d'|' -f1)"
+BID="$(printf '%s' "$RESOLVED" | cut -d'|' -f2)"
+EXE="$(printf '%s' "$RESOLVED" | cut -d'|' -f3)"
+MANUAL_INT="$(printf '%s' "$RESOLVED" | cut -d'|' -f4)"
+MANUAL_XML="<false/>"
+[ "$MANUAL_INT" = "1" ] && MANUAL_XML="<true/>"
+
+if [ "$ACTION" = "bind" ] && is_blocked_id "$BID"; then
+  echo "[ChessDaD] Refused blocked bundle ID: $BID" >&2
   exit 1
 fi
-exec "$HELPER" auto
+
+write_state_file() {
+  SBID="$(xml_escape "$1")"
+  SEXE="$(xml_escape "$2")"
+  STATE_XML="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+	<key>BundleID</key>
+	<string>$SBID</string>
+	<key>Executable</key>
+	<string>$SEXE</string>
+	<key>Manual</key>
+	$MANUAL_XML
+</dict>
+</plist>"
+  for CANDIDATE in     "$USER_DATA/binding.plist"     "$APP_SUPPORT/binding.plist"     "$JB_PREFIX/usr/libexec/chessdad-binding.plist"; do
+    if atomic_write "$CANDIDATE" "$STATE_XML"; then
+      WRITTEN_STATE="$CANDIDATE"
+      return 0
+    fi
+  done
+  return 1
+}
+
+write_filter_file() {
+  FBID="$(xml_escape "$1")"
+  FILTER_XML="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+	<key>Filter</key>
+	<dict>
+		<key>Bundles</key>
+		<array>
+			<string>$FBID</string>
+		</array>
+	</dict>
+</dict>
+</plist>"
+  atomic_write "$PLIST_PATH" "$FILTER_XML"
+}
+
+WRITTEN_STATE=""
+FILTER_OK=0
+STATE_OK=0
+
+if [ "$ACTION" = "bind" ] && [ -n "$BID" ]; then
+  if write_state_file "$BID" "$EXE"; then STATE_OK=1; fi
+  if write_filter_file "$BID"; then FILTER_OK=1; fi
+elif [ "$ACTION" = "disable" ]; then
+  if write_filter_file "com.doo2h.chessdad.disabled"; then FILTER_OK=1; fi
+  echo "[ChessDaD] No supported chess application was found."
+elif [ "$ACTION" = "keep" ] && [ -n "$BID" ]; then
+  if write_state_file "$BID" "$EXE"; then STATE_OK=1; fi
+  FILTER_OK=1
+  echo "[ChessDaD] No supported chess application was found."
+fi
+
+if [ "$FILTER_OK" -eq 1 ]; then
+  rm -f "$JB_PREFIX/usr/libexec/chessdad-previous-filter.plist" 2>/dev/null || true
+  if [ "$ACTION" = "bind" ]; then
+    echo "[ChessDaD] Bound to $BID"
+  fi
+  echo "[ChessDaD] Filter: $PLIST_PATH"
+  [ -n "$WRITTEN_STATE" ] && echo "[ChessDaD] State: $WRITTEN_STATE"
+  exit 0
+fi
+
+# Fallback: if root shell could not write filter directly, try helper auto (which prints full diagnostics on failure).
+if [ -x "$HELPER" ]; then
+  exec "$HELPER" auto
+fi
+
+echo "[ChessDaD] Could not write filter at $PLIST_PATH (uid=$(id -u), state_ok=$STATE_OK state=$WRITTEN_STATE)" >&2
+exit 1

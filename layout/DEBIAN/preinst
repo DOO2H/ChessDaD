@@ -31,7 +31,7 @@ esac
 FILTER="$JB_PREFIX/Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist"
 STATE="$JB_PREFIX/usr/libexec/chessdad-binding.plist"
 PREVIOUS="$JB_PREFIX/usr/libexec/chessdad-previous-filter.plist"
-if [ -f "$FILTER" ] && [ ! -e "$STATE" ]; then
+if [ -f "$FILTER" ] && [ ! -e "$JB_PREFIX/var/mobile/Library/ChessDaD/binding.plist" ] && [ ! -e "$JB_PREFIX/Library/Application Support/ChessDaD/binding.plist" ] && [ ! -e "$STATE" ]; then
   mkdir -p "$JB_PREFIX/usr/libexec"
   rm -f "$PREVIOUS"
   cp "$FILTER" "$PREVIOUS"

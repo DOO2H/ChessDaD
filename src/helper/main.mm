@@ -100,7 +100,7 @@ static int StopApp(NSDictionary *app) {
 int main(int argc,char **argv) {
  @autoreleasepool {
     if(argc<2) {
-        fprintf(stderr,"Usage: chessdad-helper auto|reset|list|select <bundle-id>|stop <bundle-id>\n");
+        fprintf(stderr,"Usage: chessdad-helper auto|reset|resolve|list|select <bundle-id>|stop <bundle-id>\n");
         return 2;
     }
     NSString *selfPath=SelfPath();
@@ -109,7 +109,9 @@ int main(int argc,char **argv) {
                    stringByDeletingLastPathComponent];
     CDAppDiscovery *d=nil;
 #ifdef __APPLE__
-    if(geteuid()!=0){fprintf(stderr,"ChessDaD helper requires root privileges.\n");return 1;}
+    NSString *cmdCheck=[NSString stringWithUTF8String:argv[1]];
+    BOOL readOnly=([cmdCheck isEqualToString:@"resolve"]||[cmdCheck isEqualToString:@"list"]);
+    if(!readOnly&&geteuid()!=0){fprintf(stderr,"ChessDaD helper requires root privileges (uid=%u euid=%u sandboxed=%s).\n",(unsigned)getuid(),(unsigned)geteuid(),[CDAppDiscovery sandboxStatusDescription].UTF8String);return 1;}
     d=[CDAppDiscovery systemDiscoveryWithJailbreakRoot:jb];
 #else
     NSString *appRoot=[jb stringByDeletingLastPathComponent];
@@ -121,7 +123,15 @@ int main(int argc,char **argv) {
     BOOL ok=NO;
     if(argc==2&&[cmd isEqualToString:@"auto"])ok=[d autoDiscover:&error resetManual:NO];
     else if(argc==2&&[cmd isEqualToString:@"reset"])ok=[d autoDiscover:&error resetManual:YES];
-    else if(argc==2&&[cmd isEqualToString:@"list"]) {
+    else if(argc==2&&[cmd isEqualToString:@"resolve"]) {
+        NSDictionary *res=[d resolveAutoResetManual:NO];
+        NSString *action=[res objectForKey:@"action"]?:@"";
+        NSString *bid=[res objectForKey:@"bundleID"]?:@"";
+        NSString *exe=[res objectForKey:@"executable"]?:@"";
+        int manual=[[res objectForKey:@"manual"] boolValue]?1:0;
+        printf("%s|%s|%s|%d\n",action.UTF8String,bid.UTF8String,exe.UTF8String,manual);
+        return 0;
+    } else if(argc==2&&[cmd isEqualToString:@"list"]) {
         NSData *data=[NSPropertyListSerialization dataWithPropertyList:[d availableApps]
             format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
         if(data)fwrite(data.bytes,1,data.length,stdout);
@@ -147,6 +157,7 @@ int main(int argc,char **argv) {
     if(error)printf("[ChessDaD] %s\n",error.UTF8String);
     else printf("[ChessDaD] Bound to %s\n",current?current.UTF8String:"");
     printf("[ChessDaD] Filter: %s\n",d.filterPath.UTF8String);
+    printf("[ChessDaD] State: %s\n",[d activeStatePath].UTF8String);
     return 0;
  }
 }

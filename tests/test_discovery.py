@@ -33,13 +33,18 @@ try:
 #include <stdio.h>
 int main(int argc,char **argv) {
  @autoreleasepool {
-  if(argc!=4)return 2;
+  if(argc!=4&&argc!=5)return 2;
   NSString *bid=[NSString stringWithUTF8String:argv[1]];
   NSString *exe=[NSString stringWithUTF8String:argv[2]];
   NSString *path=[NSString stringWithUTF8String:argv[3]];
   NSData *data=[NSData dataWithContentsOfFile:path];
   NSDictionary *filter=data?[NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL]:nil;
-  BOOL target=[CDAppDiscovery isRuntimeTarget:bid executable:exe filter:filter];
+  NSDictionary *state=nil;
+  if(argc==5) {
+   NSData *sd=[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:argv[4]]];
+   if(sd)state=[NSPropertyListSerialization propertyListWithData:sd options:NSPropertyListImmutable format:NULL error:NULL];
+  }
+  BOOL target=[CDAppDiscovery isRuntimeTarget:bid executable:exe filter:filter state:state];
   BOOL blocked=[CDAppDiscovery isBlockedBundleID:bid executable:exe];
   printf("%d %d\n",target?1:0,blocked?1:0);
  }
@@ -87,8 +92,13 @@ int main(int argc,char **argv) {
    return tuple(map(int,r.stdout.split()))
   def reset_files():
    shutil.copy2(ROOT/"ChessDaD.plist",filt)
-   for n in ["chessdad-binding.plist","chessdad-previous-filter.plist"]:
-    (jb/"usr/libexec"/n).unlink(missing_ok=True)
+   for p in [
+    jb/"var/mobile/Library/ChessDaD/binding.plist",
+    jb/"Library/Application Support/ChessDaD/binding.plist",
+    jb/"usr/libexec/chessdad-binding.plist",
+    jb/"usr/libexec/chessdad-previous-filter.plist",
+   ]:
+    p.unlink(missing_ok=True)
 
   reset_files()
   app("org.example.notes","Notes","ChessAIRumble")
@@ -232,7 +242,8 @@ int main(int argc,char **argv) {
 
   for p in list(apps.iterdir()):shutil.rmtree(p)
   write(filt,{"Filter":{"Bundles":["com.chess.iphone"]}})
-  (jb/"usr/libexec/chessdad-binding.plist").unlink(missing_ok=True)
+  for p in [jb/"var/mobile/Library/ChessDaD/binding.plist", jb/"Library/Application Support/ChessDaD/binding.plist", jb/"usr/libexec/chessdad-binding.plist"]:
+   p.unlink(missing_ok=True)
   app("com.chess.iphone","Chess","ChessAIRumble")
   r=h("auto")
   check(r.returncode==0 and bound()==["com.doo2h.chessdad.disabled"],"blocked existing filter is disabled when no allowed app exists")
@@ -240,6 +251,97 @@ int main(int argc,char **argv) {
   source_files=[ROOT/"layout/usr/bin/chessdad-bind",ROOT/"src/ios/CDModelReader.mm",ROOT/"src/ios/CDScopeGuard.mm",ROOT/"src/ios/Tweak.xm"]
   check(all("CFBundleDisplayName" not in p.read_text() for p in source_files),
         "identification and runtime guard do not read display names")
+
+  # === v1.0.3 roothide jbroot + non-writable primary dir + fallback + diagnostics ===
+  for p in list(apps.iterdir()):shutil.rmtree(p)
+  reset_files()
+  rh_app=app("com.chessairumble.app","ChessAIRumble","ChessAIRumble")
+
+  # 1. Primary state dir non-writable (chmod 0555): postinst + chessdad-bind must fall back to Application Support
+  user_dir=jb/"var/mobile/Library/ChessDaD"
+  app_sup=jb/"Library/Application Support/ChessDaD"
+  user_dir.mkdir(parents=True,exist_ok=True)
+  app_sup.mkdir(parents=True,exist_ok=True)
+  os.chmod(user_dir,0o555)
+  (fakebin/"chmod").write_text("#!/bin/sh\nexit 0\n")
+  (fakebin/"chmod").chmod(0o755)
+  try:
+   r=subprocess.run([str(post),"configure"],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+   fb1=app_sup/"binding.plist"
+   check(r.returncode==0 and bound()==["com.chessairumble.app"] and fb1.exists() and read(fb1)["BundleID"]=="com.chessairumble.app",
+         "postinst/chessdad-bind falls back to Application Support when primary state dir is non-writable")
+   # Verify dylib runtime target reads fallback state even when filter is unreadable/missing
+   r_rt=subprocess.run([str(probe),"com.chessairumble.app","ChessAIRumble",str(jb/"nonexistent.plist"),str(fb1)],text=True,stdout=subprocess.PIPE,check=True)
+   check(tuple(map(int,r_rt.stdout.split()))==(1,0),
+         "dylib runtime target reads fallback state when filter is unreadable")
+   # Verify blocked online app is STILL refused even if state names it
+   write(fb1,{"BundleID":"com.chess.iphone","Executable":"Chess","Manual":True})
+   r_blk=subprocess.run([str(probe),"com.chess.iphone","Chess",str(jb/"nonexistent.plist"),str(fb1)],text=True,stdout=subprocess.PIPE,check=True)
+   check(tuple(map(int,r_blk.stdout.split()))==(0,1),
+         "dylib runtime target refuses blocked online app even if fallback state names it")
+   fb1.unlink(missing_ok=True)
+  finally:
+   (fakebin/"chmod").unlink(missing_ok=True)
+   os.chmod(user_dir,0o755)
+
+  # 2. Both primary and Application Support non-writable: helper falls back to usr/libexec
+  reset_files()
+  os.chmod(user_dir,0o555)
+  os.chmod(app_sup,0o555)
+  try:
+   r=h("select","com.chessairumble.app")
+   fb2=jb/"usr/libexec/chessdad-binding.plist"
+   check(r.returncode==0 and bound()==["com.chessairumble.app"] and fb2.exists() and read(fb2)["BundleID"]=="com.chessairumble.app",
+         "helper falls back to usr/libexec when primary and Application Support dirs are non-writable")
+  finally:
+   os.chmod(user_dir,0o755)
+   os.chmod(app_sup,0o755)
+
+  # 3. Filter directory non-writable: helper prints rich diagnostic (errno, uid, euid, path, sandboxed) AND saves fallback state
+  reset_files()
+  write(filt,{"Filter":{"Bundles":["com.doo2h.chessdad.disabled"]}})
+  filt_dir=filt.parent
+  os.chmod(filt_dir,0o555)
+  try:
+   r=h("select","com.chessairumble.app")
+   err_out=r.stderr+r.stdout
+   has_diag=("errno=" in err_out and "uid=" in err_out and "euid=" in err_out and "sandboxed=" in err_out and str(filt) in err_out)
+   st_primary=user_dir/"binding.plist"
+   check(r.returncode!=0 and has_diag and st_primary.exists() and read(st_primary)["BundleID"]=="com.chessairumble.app",
+         "filter write failure prints errno/uid/euid/path/sandboxed diagnostic and still saves state")
+  finally:
+   os.chmod(filt_dir,0o755)
+
+  # 4. Entitlements file includes required roothide AppBundles + AppDataContainers keys
+  ent=read(ROOT/"Helper/entitlements.plist")
+  check(ent.get("platform-application") is True and
+        ent.get("com.apple.private.security.no-sandbox") is True and
+        ent.get("com.apple.private.security.storage.AppBundles") is True and
+        ent.get("com.apple.private.security.storage.AppDataContainers") is True,
+        "Helper/entitlements.plist includes all required roothide base entitlements")
+
+  # 5. Fake roothide .jbroot-<HEX> path layout works end-to-end with postinst
+  rh_base=base/"rh_sim"
+  rh_jb=rh_base/"root/var/containers/Bundle/Application/.jbroot-2054A5FF4C37ACC"
+  for d in ["Library/MobileSubstrate/DynamicLibraries","usr/libexec","usr/bin","var/lib/dpkg/info"]:
+   (rh_jb/d).mkdir(parents=True,exist_ok=True)
+  shutil.copy2(helper,rh_jb/"usr/libexec/chessdad-helper")
+  shutil.copy2(ROOT/"layout/usr/bin/chessdad-bind",rh_jb/"usr/bin/chessdad-bind")
+  rh_post=rh_jb/"var/lib/dpkg/info/com.doo2h.chessdad.postinst"
+  shutil.copy2(ROOT/"layout/DEBIAN/postinst",rh_post)
+  shutil.copy2(ROOT/"ChessDaD.plist",rh_jb/"Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist")
+  # Make usr/libexec non-writable to simulate the exact v1.0.2 failure directory!
+  os.chmod(rh_jb/"usr/libexec",0o555)
+  try:
+   rh_env=dict(env,CHESSDAD_APP_ROOT=str(base/"root"))
+   # Run chessdad-bind with non-writable usr/libexec (the exact dir that EPERM'd in v1.0.2)
+   r=subprocess.run([str(rh_jb/"usr/bin/chessdad-bind")],env=rh_env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+   rh_filt=rh_jb/"Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist"
+   rh_state=rh_jb/"var/mobile/Library/ChessDaD/binding.plist"
+   check(r.returncode==0 and read(rh_filt)["Filter"]["Bundles"]==["com.chessairumble.app"] and rh_state.exists(),
+         "fake roothide .jbroot tree binds cleanly via root shell even when usr/libexec is non-writable")
+  finally:
+   os.chmod(rh_jb/"usr/libexec",0o755)
 finally:
  shutil.rmtree(BUILD,ignore_errors=True)
 

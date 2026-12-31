@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dlfcn.h>
 #include <vector>
 #include <string>
 #ifdef __APPLE__
@@ -50,31 +51,62 @@ static BOOL Fail(NSString **error,NSString *message) {
     if(error)*error=message;
     return NO;
 }
+static NSString *SandboxStatus(void) {
+#ifdef __APPLE__
+    typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
+    sandbox_check_fn fn=(sandbox_check_fn)dlsym(RTLD_DEFAULT,"sandbox_check");
+    if(!fn)return @"unknown";
+    int r=fn(getpid(),NULL,0);
+    if(r>0)return @"yes";
+    if(r==0)return @"no";
+    return [NSString stringWithFormat:@"err(%d)",errno];
+#else
+    return @"n/a";
+#endif
+}
+static NSString *WriteDiag(NSString *op,NSString *path,int err) {
+    return [NSString stringWithFormat:@"Could not %@ binding file at %@ (errno=%d %s, uid=%u, euid=%u, sandboxed=%@)",
+            op,path,err,strerror(err),(unsigned)getuid(),(unsigned)geteuid(),SandboxStatus()];
+}
 static BOOL WritePlist(NSString *path,NSDictionary *dict,NSString **error) {
     NSData *data=[NSPropertyListSerialization dataWithPropertyList:dict
         format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
     if(!data)return Fail(error,@"Could not serialize the binding.");
-    NSString *templ=[[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@".chessdad-XXXXXX"];
+    NSString *dir=[path stringByDeletingLastPathComponent];
+    NSFileManager *fm=[NSFileManager defaultManager];
+    BOOL isDir=NO;
+    if(![fm fileExistsAtPath:dir isDirectory:&isDir]||!isDir) {
+        if(![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL]) {
+            int err=errno?errno:EACCES;
+            return Fail(error,WriteDiag(@"create directory for",path,err));
+        }
+    }
+    NSString *templ=[dir stringByAppendingPathComponent:@".chessdad-XXXXXX"];
     std::vector<char> name(strlen(templ.fileSystemRepresentation)+1);
     strcpy(name.data(),templ.fileSystemRepresentation);
     int fd=mkstemp(name.data());
-    if(fd<0)return Fail(error,[NSString stringWithFormat:@"Could not create binding file in %@: %s",[path stringByDeletingLastPathComponent],strerror(errno)]);
+    if(fd<0)return Fail(error,WriteDiag(@"create",path,errno));
     const char *bytes=(const char *)data.bytes;
     size_t left=data.length;
     BOOL ok=YES;
+    int savedErr=0;
+    NSString *failedOp=@"write";
     while(left) {
         ssize_t n=write(fd,bytes,left);
         if(n<0&&errno==EINTR)continue;
-        if(n<=0){ok=NO;break;}
+        if(n<=0){ok=NO;savedErr=errno?errno:EIO;failedOp=@"write";break;}
         bytes+=n;left-=(size_t)n;
     }
-    if(ok&&fchmod(fd,0644)!=0)ok=NO;
-    if(ok&&geteuid()==0&&fchown(fd,0,(gid_t)-1)!=0)ok=NO;
-    if(ok&&fsync(fd)!=0)ok=NO;
-    if(close(fd)!=0)ok=NO;
-    if(ok&&rename(name.data(),path.fileSystemRepresentation)!=0)ok=NO;
-    if(!ok)unlink(name.data());
-    return ok?YES:Fail(error,@"Could not write the binding file.");
+    if(ok&&fchmod(fd,0644)!=0){ok=NO;savedErr=errno;failedOp=@"chmod";}
+    if(ok&&geteuid()==0){(void)fchown(fd,0,(gid_t)-1);}
+    if(ok&&fsync(fd)!=0){/* ignore fsync failure on virtual fs */}
+    if(close(fd)!=0&&ok){ok=NO;savedErr=errno;failedOp=@"close";}
+    if(ok&&rename(name.data(),path.fileSystemRepresentation)!=0){ok=NO;savedErr=errno;failedOp=@"rename";}
+    if(!ok) {
+        unlink(name.data());
+        return Fail(error,WriteDiag(failedOp,path,savedErr?savedErr:EIO));
+    }
+    return YES;
 }
 static NSArray *Sorted(NSString *dir) {
     NSArray *a=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL];
@@ -94,12 +126,18 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
 }
 
 @implementation CDAppDiscovery
-@synthesize filterPath=_filterPath, statePath=_statePath, scanDirectories=_scanDirectories;
+@synthesize filterPath=_filterPath, statePath=_statePath, fallbackStatePaths=_fallbackStatePaths, scanDirectories=_scanDirectories;
+
++ (NSString *)sandboxStatusDescription { return SandboxStatus(); }
 
 + (instancetype)discoveryWithJailbreakRoot:(NSString *)jb applicationRoot:(NSString *)appRoot {
     CDAppDiscovery *d=[[CDAppDiscovery alloc] init];
     d.filterPath=[jb stringByAppendingPathComponent:@"Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist"];
-    d.statePath=[jb stringByAppendingPathComponent:@"usr/libexec/chessdad-binding.plist"];
+    d.statePath=[jb stringByAppendingPathComponent:@"var/mobile/Library/ChessDaD/binding.plist"];
+    d.fallbackStatePaths=@[
+        [jb stringByAppendingPathComponent:@"Library/Application Support/ChessDaD/binding.plist"],
+        [jb stringByAppendingPathComponent:@"usr/libexec/chessdad-binding.plist"]
+    ];
     d.scanDirectories=@[[appRoot stringByAppendingPathComponent:@"var/containers/Bundle/Application"]];
 #if !__has_feature(objc_arc)
     return [d autorelease];
@@ -113,14 +151,18 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
 + (instancetype)systemDiscoveryWithJailbreakRoot:(NSString *)jbRoot {
 #ifdef __APPLE__
     CDAppDiscovery *d=[[CDAppDiscovery alloc] init];
-    // Prefer the jailbreak root derived from the helper's own location; libroothide's jbroot()
-    // can resolve to the read-only system volume in a setuid/restricted helper process.
     BOOL useSelf=jbRoot.length && [[NSFileManager defaultManager] fileExistsAtPath:
         [jbRoot stringByAppendingPathComponent:@"Library/MobileSubstrate/DynamicLibraries"]];
-    d.filterPath=useSelf ? [jbRoot stringByAppendingPathComponent:@"Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist"]
-                         : jbroot(@"/Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist");
-    d.statePath=useSelf ? [jbRoot stringByAppendingPathComponent:@"usr/libexec/chessdad-binding.plist"]
-                        : jbroot(@"/usr/libexec/chessdad-binding.plist");
+    auto jbJoin=^NSString *(NSString *rel) {
+        if(useSelf)return [jbRoot stringByAppendingPathComponent:rel];
+        return jbroot([@"/" stringByAppendingString:rel]);
+    };
+    d.filterPath=jbJoin(@"Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist");
+    d.statePath=jbJoin(@"var/mobile/Library/ChessDaD/binding.plist");
+    d.fallbackStatePaths=@[
+        jbJoin(@"Library/Application Support/ChessDaD/binding.plist"),
+        jbJoin(@"usr/libexec/chessdad-binding.plist")
+    ];
     NSMutableArray *dirs=[NSMutableArray array];
     for(NSString *p in @[rootfs(@"/var/containers/Bundle/Application"),
                          jbroot(@"/var/containers/Bundle/Application"),
@@ -131,6 +173,7 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
     d.scanDirectories=dirs;
     return d;
 #else
+    (void)jbRoot;
     return nil;
 #endif
 }
@@ -160,7 +203,6 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
     NSString *n=Norm(l);
     if((Has(n,@"chess")||Has(n,@"rumble")) &&
        (Has(n,@"online")||Has(n,@"multiplayer")||Has(n,@"pvp")))return YES;
-    // GRAVITY's Chess Rumble is an online multiplayer game.
     if(Has(l,@"com.gravity.")&&Has(n,@"chess"))return YES;
     return NO;
 }
@@ -195,13 +237,20 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
 }
 
 + (BOOL)isRuntimeTarget:(NSString *)bid executable:(NSString *)exe filter:(NSDictionary *)filter {
+    return [self isRuntimeTarget:bid executable:exe filter:filter state:nil];
+}
+
++ (BOOL)isRuntimeTarget:(NSString *)bid executable:(NSString *)exe filter:(NSDictionary *)filter state:(NSDictionary *)state {
     NSInteger score=[self scoreForBundleID:bid executable:exe];
     if(score<=0)return NO;
+    NSString *stateID=S(state,@"BundleID");
+    if(stateID.length&&![self isBlockedBundleID:stateID]) {
+        return [stateID isEqualToString:bid];
+    }
     if(filter) {
         NSString *bound=FilterID(filter);
         return bound&&[bound isEqualToString:bid];
     }
-    // If the app sandbox cannot read the filter, accept only strong stable identifiers.
     return score>=65;
 }
 
@@ -286,25 +335,106 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
     return out;
 }
 
-- (NSString *)currentBundleID { return FilterID(ReadDict(self.filterPath)); }
+- (NSArray<NSString *> *)allStatePaths {
+    NSMutableArray *paths=[NSMutableArray array];
+    if(self.statePath.length)[paths addObject:self.statePath];
+    for(NSString *p in self.fallbackStatePaths) {
+        if(p.length&&![paths containsObject:p])[paths addObject:p];
+    }
+    return paths;
+}
+
+- (NSDictionary *)readState {
+    for(NSString *p in [self allStatePaths]) {
+        NSDictionary *d=ReadDict(p);
+        if(d&&S(d,@"BundleID").length)return d;
+    }
+    return nil;
+}
+
+- (NSString *)activeStatePath {
+    for(NSString *p in [self allStatePaths]) {
+        NSDictionary *d=ReadDict(p);
+        if(d&&S(d,@"BundleID").length)return p;
+    }
+    return self.statePath;
+}
+
+- (NSString *)legacyPreviousFilterPath {
+    NSString *base=[self.filterPath stringByDeletingLastPathComponent]; // DynamicLibraries
+    base=[base stringByDeletingLastPathComponent]; // MobileSubstrate
+    base=[base stringByDeletingLastPathComponent]; // Library
+    base=[base stringByDeletingLastPathComponent]; // jbroot
+    return [base stringByAppendingPathComponent:@"usr/libexec/chessdad-previous-filter.plist"];
+}
+
+- (NSString *)currentBundleID {
+    NSDictionary *state=[self readState];
+    NSString *stateID=S(state,@"BundleID");
+    NSString *filterID=FilterID(ReadDict(self.filterPath));
+    if(filterID.length&&![CDAppDiscovery isBlockedBundleID:filterID]) {
+        if(stateID.length&&![CDAppDiscovery isBlockedBundleID:stateID]&&![filterID isEqualToString:stateID]) {
+            // If state was updated in a fallback location while filter stayed at the default, prefer state.
+            if([filterID isEqualToString:@"com.chessairumble.app"]||[filterID isEqualToString:@"com.doo2h.chessdad.disabled"])
+                return stateID;
+        }
+        return filterID;
+    }
+    if(stateID.length&&![CDAppDiscovery isBlockedBundleID:stateID])return stateID;
+    return filterID;
+}
+
 - (BOOL)isAutomatic {
-    NSDictionary *state=ReadDict(self.statePath);
+    NSDictionary *state=[self readState];
     return ![[state objectForKey:@"Manual"] isKindOfClass:[NSNumber class]] || ![[state objectForKey:@"Manual"] boolValue];
 }
 - (NSDictionary *)currentApp { return Find([self availableApps],[self currentBundleID]); }
 
 - (int)lock {
-    NSString *dir=[self.filterPath stringByDeletingLastPathComponent];
-    int fd=open(dir.fileSystemRepresentation,O_RDONLY);
-    if(fd>=0) {
-        while(flock(fd,LOCK_EX)!=0) {
-            if(errno==EINTR)continue;
-            close(fd);return -1;
+    for(NSString *candidate in @[[self.filterPath stringByDeletingLastPathComponent],
+                                 [self.statePath stringByDeletingLastPathComponent]]) {
+        int fd=open(candidate.fileSystemRepresentation,O_RDONLY);
+        if(fd>=0) {
+            while(flock(fd,LOCK_EX)!=0) {
+                if(errno==EINTR)continue;
+                close(fd);fd=-1;break;
+            }
+            if(fd>=0)return fd;
         }
     }
-    return fd;
+    return -1;
 }
 - (void)unlock:(int)fd {if(fd>=0){flock(fd,LOCK_UN);close(fd);}}
+
+- (BOOL)writeState:(NSDictionary *)state writtenPath:(NSString **)writtenPath error:(NSString **)error {
+    NSMutableArray *errors=[NSMutableArray array];
+    for(NSString *p in [self allStatePaths]) {
+        NSDictionary *existing=ReadDict(p);
+        if([existing isEqualToDictionary:state]) {
+            if(writtenPath)*writtenPath=p;
+            return YES;
+        }
+        NSString *err=nil;
+        if(WritePlist(p,state,&err)) {
+            if(writtenPath)*writtenPath=p;
+            return YES;
+        }
+        if(err)[errors addObject:err];
+    }
+    return Fail(error,errors.count?[errors componentsJoinedByString:@"; "]:@"Could not write state file.");
+}
+
+- (BOOL)saveStateOnlyForBundleID:(NSString *)bid manual:(BOOL)manual error:(NSString **)error {
+    if([CDAppDiscovery isBlockedBundleID:bid])
+        return Fail(error,@"Refused: online chess and system applications are blocked.");
+    NSDictionary *app=Find([self availableApps],bid);
+    if(!app)return Fail(error,@"Refused: the application is not an installed, supported single-player chess application.");
+    NSString *exe=[app objectForKey:@"executable"]?:@"";
+    if([CDAppDiscovery scoreForBundleID:bid executable:exe]<=0)
+        return Fail(error,@"Refused: this application is blocked or is not a supported chess application.");
+    NSDictionary *state=@{@"BundleID":bid,@"Executable":exe,@"Manual":@(manual)};
+    return [self writeState:state writtenPath:NULL error:error];
+}
 
 - (BOOL)bind:(NSDictionary *)app manual:(BOOL)manual error:(NSString **)error {
     NSString *bid=[app objectForKey:@"bundleID"];
@@ -313,22 +443,30 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
         return Fail(error,@"Refused: this application is blocked or is not a supported chess application.");
     NSDictionary *filter=@{@"Filter":@{@"Bundles":@[bid]}};
     NSDictionary *state=@{@"BundleID":bid,@"Executable":exe,@"Manual":@(manual)};
+    NSString *stateErr=nil;
+    NSString *writtenState=nil;
+    BOOL stateOK=[self writeState:state writtenPath:&writtenState error:&stateErr];
     NSDictionary *oldFilter=ReadDict(self.filterPath);
-    NSDictionary *oldState=ReadDict(self.statePath);
-    if(![oldState isEqualToDictionary:state]&&!WritePlist(self.statePath,state,error))return NO;
-    if(![oldFilter isEqualToDictionary:filter]&&!WritePlist(self.filterPath,filter,error)) {
-        if(oldState)WritePlist(self.statePath,oldState,NULL);
-        else unlink(self.statePath.fileSystemRepresentation);
-        return NO;
+    NSString *filterErr=nil;
+    BOOL filterOK=YES;
+    if(![oldFilter isEqualToDictionary:filter]) {
+        filterOK=WritePlist(self.filterPath,filter,&filterErr);
     }
-    return YES;
+    if(filterOK&&stateOK)return YES;
+    if(!filterOK&&stateOK) {
+        return Fail(error,[NSString stringWithFormat:@"Saved fallback state at %@, but %@",writtenState,filterErr?:@"filter write failed"]);
+    }
+    if(filterOK&&!stateOK) {
+        // Filter succeeded even though all state paths failed; report error only if filter also failed.
+        return YES;
+    }
+    return Fail(error,[NSString stringWithFormat:@"%@; %@",stateErr?:@"state write failed",filterErr?:@"filter write failed"]);
 }
 
 - (BOOL)selectBundleID:(NSString *)bid error:(NSString **)error {
     if([CDAppDiscovery isBlockedBundleID:bid])
         return Fail(error,@"Refused: online chess and system applications are blocked.");
     int fd=[self lock];
-    if(fd<0)return Fail(error,@"Could not lock the filter directory.");
     NSDictionary *app=Find([self availableApps],bid);
     BOOL ok=app?[self bind:app manual:YES error:error]:
         Fail(error,@"Refused: the application is not an installed, supported single-player chess application.");
@@ -336,11 +474,9 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
     return ok;
 }
 
-- (BOOL)autoDiscover:(NSString **)error resetManual:(BOOL)reset {
-    int fd=[self lock];
-    if(fd<0)return Fail(error,@"Could not lock the filter directory.");
+- (NSDictionary *)resolveAutoResetManual:(BOOL)reset {
     NSArray *apps=[self availableApps];
-    NSDictionary *state=ReadDict(self.statePath);
+    NSDictionary *state=[self readState];
     NSDictionary *current=nil;
     BOOL manual=NO;
     if(!reset) {
@@ -348,10 +484,8 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
             current=Find(apps,S(state,@"BundleID"));
             manual=current&&[[state objectForKey:@"Manual"] isKindOfClass:[NSNumber class]]&&[[state objectForKey:@"Manual"] boolValue];
         } else {
-            // Migrate a binding made by v1.0.0.
-            NSString *legacy=[self currentBundleID];
-            NSDictionary *previous=ReadDict([[self.statePath stringByDeletingLastPathComponent]
-                stringByAppendingPathComponent:@"chessdad-previous-filter.plist"]);
+            NSString *legacy=FilterID(ReadDict(self.filterPath));
+            NSDictionary *previous=ReadDict([self legacyPreviousFilterPath]);
             if(previous)legacy=FilterID(previous);
             current=Find(apps,legacy);
         }
@@ -362,28 +496,49 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
     NSDictionary *chosen=current;
     if(!manual&&best&&(!current||[[best objectForKey:@"score"] integerValue]>[[current objectForKey:@"score"] integerValue]))
         chosen=best;
-
-    BOOL ok=YES;
     if(chosen) {
-        ok=[self bind:chosen manual:manual error:error];
+        return @{@"action":@"bind",
+                 @"bundleID":[chosen objectForKey:@"bundleID"],
+                 @"executable":[chosen objectForKey:@"executable"]?:@"",
+                 @"manual":@(manual)};
+    }
+    NSString *existing=FilterID(ReadDict(self.filterPath));
+    if(!existing||[CDAppDiscovery isBlockedBundleID:existing]) {
+        return @{@"action":@"disable",
+                 @"bundleID":@"com.doo2h.chessdad.disabled",
+                 @"executable":@"",
+                 @"manual":@(NO)};
+    }
+    return @{@"action":@"keep",
+             @"bundleID":existing,
+             @"executable":state?S(state,@"Executable"):@"",
+             @"manual":@(NO)};
+}
+
+- (BOOL)autoDiscover:(NSString **)error resetManual:(BOOL)reset {
+    int fd=[self lock];
+    NSDictionary *res=[self resolveAutoResetManual:reset];
+    NSString *action=[res objectForKey:@"action"];
+    BOOL ok=YES;
+    if([action isEqualToString:@"bind"]) {
+        NSDictionary *app=@{@"bundleID":[res objectForKey:@"bundleID"],
+                            @"executable":[res objectForKey:@"executable"]?:@""};
+        ok=[self bind:app manual:[[res objectForKey:@"manual"] boolValue] error:error];
+    } else if([action isEqualToString:@"disable"]) {
+        ok=WritePlist(self.filterPath,@{@"Filter":@{@"Bundles":@[@"com.doo2h.chessdad.disabled"]}},error);
+        if(error&&ok)*error=@"No supported chess application was found.";
     } else {
-        NSString *existing=[self currentBundleID];
-        // Keep a safe previous binding if a filesystem scan temporarily returns nothing.
-        // Otherwise disable injection unless the filter is the harmless default.
-        if(!existing||[CDAppDiscovery isBlockedBundleID:existing]) {
-            ok=WritePlist(self.filterPath,@{@"Filter":@{@"Bundles":@[@"com.doo2h.chessdad.disabled"]}},error);
-        } else if(!state) {
-            // Preserve a legacy binding across subsequent upgrades.
-            ok=WritePlist(self.statePath,@{@"BundleID":existing,@"Executable":@"",@"Manual":@(NO)},error);
+        NSDictionary *state=[self readState];
+        if(!state||reset) {
+            NSDictionary *st=@{@"BundleID":[res objectForKey:@"bundleID"],
+                               @"Executable":[res objectForKey:@"executable"]?:@"",
+                               @"Manual":@(NO)};
+            [self writeState:st writtenPath:NULL error:NULL];
         }
-        if(ok&&reset&&state)
-            ok=WritePlist(self.statePath,@{@"BundleID":S(state,@"BundleID"),
-                @"Executable":S(state,@"Executable"),@"Manual":@(NO)},error);
         if(error&&ok)*error=@"No supported chess application was found.";
     }
-    NSString *legacyPath=[[self.statePath stringByDeletingLastPathComponent]
-        stringByAppendingPathComponent:@"chessdad-previous-filter.plist"];
-    if(ok&&state==nil&&ReadDict(self.statePath))unlink(legacyPath.fileSystemRepresentation);
+    NSString *legacyPath=[self legacyPreviousFilterPath];
+    if(ok&&[self readState])unlink(legacyPath.fileSystemRepresentation);
     [self unlock:fd];
     return ok;
 }

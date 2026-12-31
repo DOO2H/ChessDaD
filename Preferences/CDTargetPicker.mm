@@ -196,6 +196,14 @@
             self.tableView.userInteractionEnabled=YES;
             [self readState];
             if(rc) {
+                if(args.count==2&&[args[0] isEqualToString:@"select"]) {
+                    NSString *fbErr=nil;
+                    if([[CDAppDiscovery systemDiscovery] saveStateOnlyForBundleID:args[1] manual:YES error:&fbErr]) {
+                        [self readState];
+                        [self alert:@"ChessDaD" message:[NSString stringWithFormat:@"تم حفظ الاختيار في المسار البديل. لتحديث فلتر النظام شغّل chessdad-bind.\nSaved selection to fallback state. Run chessdad-bind if needed.\n\n%@",out?:@""]];
+                        return;
+                    }
+                }
                 [self alert:@"تعذّر تغيير التطبيق • Could not change application" message:out];
                 return;
             }

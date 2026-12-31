@@ -2,7 +2,7 @@
 set -e
 case "$1" in
   remove|purge)
-;;
+    ;;
   *)
     exit 0
     ;;
@@ -34,5 +34,5 @@ case "$SCRIPT_DIR" in
     fi
     ;;
 esac
-rm -f "$JB_PREFIX/usr/libexec/chessdad-binding.plist" "$JB_PREFIX/usr/libexec/chessdad-previous-filter.plist"
+rm -f   "$JB_PREFIX/var/mobile/Library/ChessDaD/binding.plist"   "$JB_PREFIX/Library/Application Support/ChessDaD/binding.plist"   "$JB_PREFIX/usr/libexec/chessdad-binding.plist"   "$JB_PREFIX/usr/libexec/chessdad-previous-filter.plist"
 exit 0

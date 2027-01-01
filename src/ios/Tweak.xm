@@ -73,6 +73,7 @@ static BOOL gChessDaDAllowed = NO;
                 return;
             }
             gChessDaDAllowed = YES;
+            [CDLogger installCrashHandlersWithJailbreakRoot:nil];
             CDLog(@"CTOR", @"Gated IN (bundle=%@ path=%@)", bid, NSBundle.mainBundle.bundlePath ?: @"nil");
             %init(ChessDaDHooks);
 

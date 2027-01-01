@@ -48,6 +48,14 @@ int main() {
     assert([exportedBody containsString:@"com.doo2h.chessdad.disabled"]);
     std::cout << "[PASS 3] Exported diagnostic report to " << exported.UTF8String << "\n";
 
+    // 3b. Breadcrumb logging with fsync + lastBreadcrumb + crash handler install
+    [CDLogger installCrashHandlersWithJailbreakRoot:jb];
+    [CDLogger breadcrumbWithJailbreakRoot:jb stage:@"capture.snapshot.begin"];
+    assert([[CDLogger lastBreadcrumb] isEqualToString:@"capture.snapshot.begin"]);
+    NSString *bcReport = [CDLogger buildDiagnosticReportWithJailbreakRoot:jb];
+    assert([bcReport containsString:@"[STEP] capture.snapshot.begin"]);
+    std::cout << "[PASS 3b] Breadcrumb logging (fsync) + crash handler install verified\n";
+
     // 4. Clear logs
     [CDLogger clearLogsWithJailbreakRoot:jb];
     assert(![fm fileExistsAtPath:logPath]);

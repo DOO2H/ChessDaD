@@ -9,6 +9,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)isBundleIDBlocked:(NSString *)bundleID;
 // Heuristic scan of visible UI labels/buttons to detect if an in-app online/PvP mode is active
 + (BOOL)isOnlinePvPModeVisibleInWindow:(nullable UIWindow *)window;
+// Returns YES for browsers (Chrome/Brave/Safari/Firefox/Edge/WKWebView hosts) and Discord/RN/Flutter/Unity hosts.
+// In these hosts ChessDaD uses vision-only capture with ZERO ObjC reflection and ZERO host view-hierarchy walking.
++ (BOOL)isVisionOnlyHost;
++ (BOOL)isVisionOnlyHostBundleID:(nullable NSString *)bundleID;
 @end
 
 NS_ASSUME_NONNULL_END

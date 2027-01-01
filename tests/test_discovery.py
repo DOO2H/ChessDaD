@@ -492,6 +492,83 @@ int main(int argc,char **argv) {
         runtime("ChessAiRumble", "ChessAiRumble") == (1, 0),
         "v1.0.7 separate offline ChessAiRumble is selectable and writes exact filter")
 
+  # v1.0.8 regressions: helper log must record bound=<id> (NOT bound=disabled) and AppPath must not double .jbroot
+  diag_log = jb / "var/mobile/Library/ChessDaD/diag/chessdad.log"
+  log_txt = diag_log.read_text() if diag_log.exists() else ""
+  check("cmd=select OK bound=ChessAiRumble" in log_txt,
+        "v1.0.8 helper logs actual bound=<bundleID> instead of bound=disabled after select")
+  st_car = read(jb / "var/mobile/Library/ChessDaD/binding.plist")
+  check("/.jbroot-" not in st_car.get("AppPath", ""),
+        "v1.0.8 binding.plist AppPath has no doubled .jbroot prefix")
+
+  # v1.0.8 discovery breadth + Chess.com-specific blocking only + inventory report
+  inv_src=BUILD/"inventory_probe.mm"
+  inv_src.write_text(r'''
+#import "CDAppDiscovery.h"
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+ @autoreleasepool {
+  const char *envRoot=getenv("CHESSDAD_APP_ROOT");
+  NSString *appRoot=[NSString stringWithUTF8String:envRoot];
+  CDAppDiscovery *d=[CDAppDiscovery discoveryWithJailbreakRoot:@"/nonexistent-jb" applicationRoot:appRoot];
+  printf("%s", [d discoveredAppsReport].UTF8String);
+ }
+ return 0;
+}
+''')
+  inv=BUILD/"inventory_probe"
+  subprocess.run(compiler+["-I"+str(ROOT/"src/ios"),str(ROOT/"src/ios/CDAppDiscovery.mm"),str(inv_src),*libs,"-o",str(inv)],check=True)
+  def inventory():
+   return subprocess.run([str(inv)],env=dict(os.environ,CHESSDAD_APP_ROOT=str(base/"root")),text=True,stdout=subprocess.PIPE,check=True).stdout
+
+  shutil.rmtree(apps)
+  apps.mkdir(parents=True)
+  if sys_apps.exists(): shutil.rmtree(sys_apps)
+  sys_apps.mkdir(parents=True)
+  reset_files()
+
+  def custom(path, info):
+   path.mkdir(parents=True, exist_ok=True)
+   info.setdefault("CFBundlePackageType","APPL")
+   write(path/"Info.plist", info, True)
+   return path
+
+  custom(apps/"USER-CAR-0001"/"ChessAiRumble.app", {"CFBundleIdentifier":"ChessAiRumble","CFBundleExecutable":"Chess",
+        "CFBundleDisplayName":"ChessAiRumble","CFBundleName":"ChessAiRumble","CFBundleURLTypes":[{"CFBundleURLSchemes":["chess"]}]})
+  custom(base/"root/var/containers/Bundle/trollstore/TrollChess.app", {"CFBundleIdentifier":"com.user.trollchess","CFBundleExecutable":"TrollChess","CFBundleDisplayName":"Troll Chess"})
+  custom(apps/"NESTED-0002"/"Payload"/"NestedChess.app", {"CFBundleIdentifier":"org.nested.chess","CFBundleExecutable":"NestedChess","CFBundleDisplayName":"Nested"})
+  custom(apps/"UNUSUAL-0003"/"Odd.app", {"CFBundleIdentifier":"Chess Ai Rumble+x","CFBundleExecutable":"Odd"})
+  custom(apps/"NAME-0004"/"MyChess.app", {"CFBundleIdentifier":"com.hobby.mychess","CFBundleExecutable":"MyChess","CFBundleDisplayName":"Chess Offline"})
+  custom(apps/"9382A3FC-EFB8-4307-9C3B-36FACBA48ACF"/"Chess.app", {"CFBundleIdentifier":"ChessAiRumble","CFBundleExecutable":"Chess","CFBundleDisplayName":"ChessAiRumble"})
+  app("com.chess.iphone","Chess","Chess")
+  custom(apps/"URL-0005"/"Sneaky.app", {"CFBundleIdentifier":"com.sneaky.repack","CFBundleExecutable":"Sneaky","CFBundleDisplayName":"Sneaky","CFBundleURLTypes":[{"CFBundleURLSchemes":["chesscom"]}]})
+  app("com.apple.mobilesafari","MobileSafari","Safari",path=sys_apps/"MobileSafari.app")
+
+  ids=[a["bundleID"] for a in listing()]
+  check("ChessAiRumble" in ids, "v1.0.8 offline ChessAiRumble (exe Chess + generic 'chess' URL scheme, other container) appears in picker")
+  check("com.user.trollchess" in ids, "v1.0.8 app in TrollStore location is discovered")
+  check("org.nested.chess" in ids, "v1.0.8 app nested under container/Payload is discovered")
+  check("Chess Ai Rumble+x" in ids, "v1.0.8 app with unusual bundle id and no display name is discovered")
+  check("com.hobby.mychess" in ids, "v1.0.8 offline app whose name contains 'Chess' is not hidden")
+  check("com.chess.iphone" not in ids, "v1.0.8 com.chess.iphone stays hidden")
+  check("com.sneaky.repack" not in ids, "v1.0.8 chesscom URL scheme repack stays hidden")
+  uuid_listed=[a for a in listing() if "9382A3FC" in a.get("path","")]
+  check(len(uuid_listed)==0, "v1.0.8 Chess.com UUID package stays hidden")
+  rs=h("select","ChessAiRumble")
+  check(rs.returncode==0 and bound()==["ChessAiRumble"], "v1.0.8 offline ChessAiRumble is selectable and writes exact filter")
+  check(h("select","Chess Ai Rumble+x").returncode==0 and bound()==["Chess Ai Rumble+x"], "v1.0.8 unusual bundle id is selectable")
+
+  rep=inventory()
+  print(rep)
+  check("[user] shown | id=ChessAiRumble" in rep, "v1.0.8 inventory lists offline ChessAiRumble as shown")
+  check("blocked: Chess.com UUID" in rep, "v1.0.8 inventory reports reason 'blocked: Chess.com UUID'")
+  check("blocked: com.chess.* id" in rep, "v1.0.8 inventory reports reason 'blocked: com.chess.* id'")
+  check("chesscom URL scheme" in rep, "v1.0.8 inventory reports reason chesscom URL scheme")
+  check("[system] shown | id=com.apple.mobilesafari" in rep, "v1.0.8 inventory marks Safari as system section")
+  check("id=Chess Ai Rumble+x" in rep and "display=(none)" in rep, "v1.0.8 inventory lists unusual id with missing display name")
+
+
 
 finally:
  shutil.rmtree(BUILD,ignore_errors=True)

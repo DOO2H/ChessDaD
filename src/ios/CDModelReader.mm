@@ -50,7 +50,12 @@ bool isSafeNSObject(id o) {
 }
 bool relevant(const std::string& n0) {
     std::string n=lower(n0);
-    if(contains(n,"pasteboard")||contains(n,"keyboard")||contains(n,"storyboard")||contains(n,"clipboard")||contains(n,"onboard"))return false;
+    for(const char* nonChess : {"pasteboard","keyboard","storyboard","clipboard","onboard",
+                                "dashboard","cardboard","billboard","leaderboard",
+                                "whiteboard","blackboard","springboard","backboard",
+                                "switchboard","soundboard","sideboard","artboard"}) {
+        if(contains(n,nonChess))return false;
+    }
     return contains(n,"chess")||contains(n,"board")||contains(n,"fen")||contains(n,"pgn");
 }
 bool ownClass(Class c) {
@@ -67,6 +72,7 @@ bool unsafeReflectClass(Class c) {
     if(n.empty())return true;
     // Never invoke arbitrary ObjC getters/ivars on Swift-mangled, Unity, Metal, AdSDK, GameKit, or system UI classes.
     if(!isSafeNSObjectClass(c))return true;
+    if(contains(n,"_Tt")||contains(n,"Swift")||contains(n,"Chrome")||contains(n,"Discord"))return true;
     static const char* skip[]={
         "_Tt","__Swift","Swift.","__NSAtom","NSProxy","_NSZombie","Object",
         "Unity","MTL","EAGL","CAEAGL","CAMetal",
@@ -203,7 +209,7 @@ Method safeMethod(id obj,SEL sel,bool clsMethod=false) {
     } else {
         if(!isSafeNSObject(obj))return nullptr;
     }
-    if(![obj respondsToSelector:sel])return nullptr;
+    // Check C runtime method table FIRST (zero ObjC messages -> cannot trigger ___forwarding___)
     Class c=object_getClass(obj);
     if(!c)return nullptr;
     Method m=class_getInstanceMethod(c,sel);

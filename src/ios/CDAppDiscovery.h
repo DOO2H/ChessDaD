@@ -30,6 +30,10 @@
 + (NSString *)sandboxStatusDescription;
 
 - (NSArray<NSDictionary *> *)availableApps;
+- (NSArray<NSString *> *)allAppBundlePaths;
+- (NSArray<NSDictionary *> *)appInventory;
+- (NSString *)discoveredAppsReport;
++ (NSString *)hiddenReasonForAppAtPath:(NSString *)appPath info:(NSDictionary *)info;
 - (NSArray<NSString *> *)allStatePaths;
 - (NSDictionary *)readState;
 - (NSString *)activeStatePath;

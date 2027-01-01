@@ -18,8 +18,11 @@
     UIButton *exportBtn = [self makeActionButton:@"تصدير • Export" color:[UIColor systemGreenColor] action:@selector(exportTapped)];
     UIButton *refreshBtn = [self makeActionButton:@"تحديث" color:[UIColor systemGrayColor] action:@selector(refreshReport)];
     UIButton *clearBtn = [self makeActionButton:@"مسح" color:[UIColor systemRedColor] action:@selector(clearTapped)];
+    UIButton *safeBtn = [self makeActionButton:@"إعادة ضبط وضع الأمان • Reset safe mode" color:[UIColor systemOrangeColor] action:@selector(resetSafeModeTapped)];
 
     UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[copyBtn, exportBtn, refreshBtn, clearBtn]];
+    safeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:safeBtn];
     bar.axis = UILayoutConstraintAxisHorizontal;
     bar.spacing = 8;
     bar.distribution = UIStackViewDistributionFillProportionally;
@@ -44,7 +47,12 @@
         [bar.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
         [bar.heightAnchor constraintEqualToConstant:38],
 
-        [self.textView.topAnchor constraintEqualToAnchor:bar.bottomAnchor constant:10],
+        [safeBtn.topAnchor constraintEqualToAnchor:bar.bottomAnchor constant:8],
+        [safeBtn.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+        [safeBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+        [safeBtn.heightAnchor constraintEqualToConstant:34],
+
+        [self.textView.topAnchor constraintEqualToAnchor:safeBtn.bottomAnchor constant:10],
         [self.textView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
         [self.textView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
         [self.textView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-10],
@@ -97,6 +105,16 @@
         avc.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, 60, 1, 1);
     }
     [self presentViewController:avc animated:YES completion:nil];
+}
+
+- (void)resetSafeModeTapped {
+    [CDLogger resetAllSafeModesWithJailbreakRoot:nil];
+    [self refreshReport];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"وضع الأمان • Safe mode"
+                                                                message:@"تمت إعادة ضبط وضع الأمان لكل التطبيقات. أغلق التطبيق المستهدف وافتحه من جديد.\nSafe mode reset for all apps. Close and reopen the target app."
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"حسناً • OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)clearTapped {

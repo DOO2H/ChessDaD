@@ -1,9 +1,14 @@
 #import "CDBoardCapture.h"
+#import "CDScopeGuard.h"
 #import <QuartzCore/QuartzCore.h>
+#ifdef __APPLE__
+#include <os/proc.h>
+#endif
 
 @implementation CDBoardCapture
 
 + (nullable UIWindow *)findHostGameWindow {
+    if (![NSThread isMainThread]) return nil;
     @try {
     UIApplication *app = UIApplication.sharedApplication;
     if (!app || app.applicationState != UIApplicationStateActive) return nil;
@@ -61,7 +66,7 @@
 }
 
 + (CGRect)findBoardFrameInViewHierarchy:(UIWindow *)window {
-    if (!window) return CGRectZero;
+    if (!window || ![NSThread isMainThread] || [CDScopeGuard isVisionOnlyHost]) return CGRectZero;
     CGRect best = CGRectZero;
     CGFloat bestScore = 0.0;
     @try {
@@ -72,27 +77,35 @@
 
 + (chessdad::RGBImage)captureWindowRGB:(UIWindow *)window {
     chessdad::RGBImage out;
-    if (!window || window.hidden) return out;
-    if (window.windowScene && window.windowScene.activationState != UISceneActivationStateForegroundActive) return out;
+    if (![NSThread isMainThread] || !window || window.hidden) return out;
+    if ([NSStringFromClass([window class]) isEqualToString:@"CDOverlayWindow"]) return out;
+    if (!window.windowScene || window.windowScene.activationState != UISceneActivationStateForegroundActive) return out;
+#ifdef __APPLE__
+    // Memory guard: refuse snapshot if process has < 48 MB available (prevents Jetsam kill in Chrome/Discord)
+    size_t avail = os_proc_available_memory();
+    if (avail > 0 && avail < (48u * 1024u * 1024u)) return out;
+#endif
+    @autoreleasepool {
     @try {
 
     CGSize sz = window.bounds.size;
     int W = (int)floor(sz.width);
     int H = (int)floor(sz.height);
-    if (W < 64 || H < 64) return out;
+    if (W < 64 || H < 64 || W > 2048 || H > 2048) return out;
 
-    // Render at 1.0x point scale into RGBA bitmap
+    // Render at 1.0x point scale into RGBA bitmap.
+    // Never fall back to [window.layer renderInContext:] — it crashes WKWebView / CAMetalLayer hosts.
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.scale = 1.0;
     fmt.opaque = YES;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(W, H) format:fmt];
 
+    __block BOOL drewOK = NO;
     UIImage *snapshot = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        BOOL ok = [window drawViewHierarchyInRect:CGRectMake(0, 0, W, H) afterScreenUpdates:NO];
-        if (!ok) {
-            [window.layer renderInContext:ctx.CGContext];
-        }
+        (void)ctx;
+        drewOK = [window drawViewHierarchyInRect:CGRectMake(0, 0, W, H) afterScreenUpdates:NO];
     }];
+    if (!drewOK || !snapshot) return out;
 
     CGImageRef cgImg = snapshot.CGImage;
     if (!cgImg) return out;
@@ -117,6 +130,7 @@
         NSLog(@"[ChessDaD] captureWindowRGB exception guarded: %@", e);
         out.data.clear();
         out.width = out.height = 0;
+    }
     }
     return out;
 }

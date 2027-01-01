@@ -38,8 +38,41 @@
     return NO;
 }
 
++ (BOOL)isVisionOnlyHostBundleID:(NSString *)bundleID {
+    NSString *l = (bundleID && bundleID.length) ? bundleID.lowercaseString : @"";
+    if (l.length) {
+        NSArray<NSString *> *exact = @[
+            @"com.google.chrome.ios",
+            @"com.brave.ios.browser",
+            @"com.apple.mobilesafari",
+            @"org.mozilla.ios.firefox",
+            @"com.microsoft.msedge",
+            @"com.opera.operatouch",
+            @"com.duckduckgo.mobile.ios",
+            @"com.vivaldi.vivaldi",
+            @"com.hammerandchisel.discord",
+            @"com.crazymind90.jliwcpy"
+        ];
+        if ([exact containsObject:l]) return YES;
+        for (NSString *tok in @[@"chrome", @"safari", @"firefox", @"brave", @"msedge",
+                                @"browser", @"webkit", @"discord", @"opera", @"vivaldi", @"duckduckgo"]) {
+            if ([l containsString:tok]) return YES;
+        }
+    }
+    // Detect React Native / Flutter / Unity / Chromium / Discord runtime hosts
+    for (NSString *clsName in @[@"CRWWebController", @"RCTBridge", @"RCTRootView",
+                                @"FlutterViewController", @"UnityFramework", @"DCDAppDelegate"]) {
+        if (NSClassFromString(clsName) != Nil) return YES;
+    }
+    return NO;
+}
+
++ (BOOL)isVisionOnlyHost {
+    return [self isVisionOnlyHostBundleID:NSBundle.mainBundle.bundleIdentifier];
+}
+
 + (BOOL)isOnlinePvPModeVisibleInWindow:(UIWindow *)window {
-    if (!window) return NO;
+    if (!window || [self isVisionOnlyHost]) return NO;
     @try {
         return [self scanViewForOnlineKeywords:window depth:0];
     } @catch (NSException *e) {

@@ -5,9 +5,97 @@
 #include <errno.h>
 #include <string.h>
 #include <time.h>
+#include <signal.h>
+#include <execinfo.h>
+#include <limits.h>
+#import "CDAppDiscovery.h"
+#include <stdlib.h>
+static NSString *CDGuardDir(NSString *jbRoot);
+static NSString *CDReadSmall(NSString *path);
 #ifdef __APPLE__
 #include <roothide.h>
 #endif
+
+static char gLastBreadcrumb[256] = "none";
+static char gCrashLogPath[PATH_MAX] = "/tmp/chessdad-dylib.log";
+static NSUncaughtExceptionHandler *gPrevExceptionHandler = NULL;
+static BOOL gCrashHandlersInstalled = NO;
+
+static void CDWriteAllAsyncSafe(int fd, const char *s) {
+    if (fd < 0 || !s) return;
+    size_t len = 0;
+    while (s[len]) ++len;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, s + off, len - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+}
+
+static void CDWriteIntAsyncSafe(int fd, int v) {
+    char buf[24];
+    int i = 0;
+    if (v < 0) {
+        buf[i++] = '-';
+        v = -v;
+    }
+    char rev[20];
+    int r = 0;
+    do {
+        rev[r++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v > 0 && r < 20);
+    while (r > 0) buf[i++] = rev[--r];
+    buf[i] = '\0';
+    CDWriteAllAsyncSafe(fd, buf);
+}
+
+static void CDSignalCrashHandler(int sig) {
+    int fd = open(gCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) {
+        fd = open("/tmp/chessdad-dylib.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    }
+    if (fd >= 0) {
+        CDWriteAllAsyncSafe(fd, "[CRASH] signal=");
+        CDWriteIntAsyncSafe(fd, sig);
+        CDWriteAllAsyncSafe(fd, " last_breadcrumb=");
+        CDWriteAllAsyncSafe(fd, gLastBreadcrumb);
+        CDWriteAllAsyncSafe(fd, "\n--- Backtrace ---\n");
+        void *frames[48];
+        int n = backtrace(frames, 48);
+        if (n > 0) {
+            backtrace_symbols_fd(frames, n, fd);
+        }
+        CDWriteAllAsyncSafe(fd, "--- End Crash ---\n");
+        fsync(fd);
+        close(fd);
+    }
+    // SA_RESETHAND restored default handler; re-raise so OS generates normal crash report
+    raise(sig);
+}
+
+static void CDUncaughtExceptionHandler(NSException *exception) {
+    @try {
+        NSString *bt = [[exception callStackSymbols] componentsJoinedByString:@"\n"];
+        NSString *msg = [NSString stringWithFormat:@"NSException %@: %@ | last_breadcrumb=%s\n%@",
+                         exception.name ?: @"?", exception.reason ?: @"", gLastBreadcrumb, bt ?: @""];
+        int fd = open(gCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd < 0) fd = open("/tmp/chessdad-dylib.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd >= 0) {
+            CDWriteAllAsyncSafe(fd, "[CRASH] ");
+            CDWriteAllAsyncSafe(fd, msg.UTF8String ?: "NSException");
+            CDWriteAllAsyncSafe(fd, "\n");
+            fsync(fd);
+            close(fd);
+        }
+    } @catch (NSException *e) {
+        (void)e;
+    }
+    if (gPrevExceptionHandler) {
+        gPrevExceptionHandler(exception);
+    }
+}
 
 static NSString *CDResolveJB(NSString *jbRoot, NSString *rel) {
     if (jbRoot.length) {
@@ -46,7 +134,7 @@ static NSString *CDProcessLabel(void) {
     return proc.length ? proc : @"unknown";
 }
 
-static BOOL CDAppendLine(NSString *path, NSString *line) {
+static BOOL CDAppendLineSync(NSString *path, NSString *line, BOOL doFsync) {
     @try {
         NSString *dir = [path stringByDeletingLastPathComponent];
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -78,6 +166,7 @@ static BOOL CDAppendLine(NSString *path, NSString *line) {
             left -= (size_t)n;
         }
         fchmod(fd, 0666);
+        if (doFsync) (void)fsync(fd);
         close(fd);
         return left == 0;
     } @catch (NSException *e) {
@@ -117,10 +206,62 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
                           CDTimestampNow(), CDProcessLabel(), tag ?: @"INFO", message ?: @""];
         NSLog(@"[ChessDaD][%@] %@", tag ?: @"INFO", message ?: @"");
         for (NSString *path in CDLogFilePaths(jbRoot)) {
-            if (CDAppendLine(path, line)) break;
+            if (CDAppendLineSync(path, line, NO)) break;
         }
     } @catch (NSException *e) {
         (void)e;
+    }
+}
+
++ (void)breadcrumbWithJailbreakRoot:(NSString *)jbRoot stage:(NSString *)stage {
+    const char *s = (stage && stage.UTF8String) ? stage.UTF8String : "unknown";
+    strncpy(gLastBreadcrumb, s, sizeof(gLastBreadcrumb) - 1);
+    gLastBreadcrumb[sizeof(gLastBreadcrumb) - 1] = '\0';
+    @try {
+        NSString *line = [NSString stringWithFormat:@"[%@] [%@] [STEP] %@\n",
+                          CDTimestampNow(), CDProcessLabel(), stage ?: @"unknown"];
+        for (NSString *path in CDLogFilePaths(jbRoot)) {
+            if (CDAppendLineSync(path, line, YES)) {
+                strncpy(gCrashLogPath, path.fileSystemRepresentation, sizeof(gCrashLogPath) - 1);
+                gCrashLogPath[sizeof(gCrashLogPath) - 1] = '\0';
+                break;
+            }
+        }
+    } @catch (NSException *e) {
+        (void)e;
+    }
+}
+
++ (void)breadcrumb:(NSString *)stage {
+    [self breadcrumbWithJailbreakRoot:nil stage:stage];
+}
+
++ (NSString *)lastBreadcrumb {
+    return [NSString stringWithUTF8String:gLastBreadcrumb] ?: @"none";
+}
+
++ (void)installCrashHandlersWithJailbreakRoot:(NSString *)jbRoot {
+    if (gCrashHandlersInstalled) return;
+    gCrashHandlersInstalled = YES;
+    // Select first writable log path for async-signal-safe crash output
+    for (NSString *path in CDLogFilePaths(jbRoot)) {
+        if (CDAppendLineSync(path, @"", NO)) {
+            strncpy(gCrashLogPath, path.fileSystemRepresentation, sizeof(gCrashLogPath) - 1);
+            gCrashLogPath[sizeof(gCrashLogPath) - 1] = '\0';
+            break;
+        }
+    }
+    gPrevExceptionHandler = NSGetUncaughtExceptionHandler();
+    NSSetUncaughtExceptionHandler(&CDUncaughtExceptionHandler);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = CDSignalCrashHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+    int sigs[] = { SIGSEGV, SIGBUS, SIGTRAP, SIGABRT, SIGILL, SIGFPE };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); ++i) {
+        sigaction(sigs[i], &sa, NULL);
     }
 }
 
@@ -181,6 +322,36 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
          nnuePath, errno, strerror(errno)];
     }
 
+    // 3b. Safe mode (crash-loop guard)
+    [out appendString:@"--- Safe Mode (crash-loop guard) ---\n"];
+    NSArray<NSString *> *safeApps = [CDLogger safeModeBundleIDsWithJailbreakRoot:jbRoot];
+    if (safeApps.count) {
+        for (NSString *b in safeApps) {
+            NSString *stage = CDReadSmall([CDGuardDir(jbRoot) stringByAppendingPathComponent:[NSString stringWithFormat:@"safemode-%@.txt", b]]);
+            [out appendFormat:@"SAFE MODE: %@ (previous crash at stage %@)\n", b, stage.length ? stage : @"unknown"];
+        }
+    } else {
+        [out appendString:@"No app is in safe mode.\n"];
+    }
+    [out appendString:@"\n"];
+
+    // 3c. Discovered apps inventory (every app found, with hidden reason)
+    @try {
+#ifdef __APPLE__
+        CDAppDiscovery *disc = [CDAppDiscovery systemDiscoveryWithJailbreakRoot:jbRoot];
+#else
+        const char *envRoot = getenv("CHESSDAD_APP_ROOT");
+        NSString *jbForApps = jbRoot.length ? jbRoot : @"/tmp/chessdad-log-fallback";
+        NSString *appRoot = (envRoot && *envRoot) ? [NSString stringWithUTF8String:envRoot]
+            : [[jbForApps stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"root"];
+        CDAppDiscovery *disc = [CDAppDiscovery discoveryWithJailbreakRoot:jbForApps applicationRoot:appRoot];
+#endif
+        NSString *inv = [disc discoveredAppsReport];
+        if (inv.length) [out appendFormat:@"%@\n", inv];
+    } @catch (NSException *e) {
+        [out appendFormat:@"--- Discovered Apps ---\n(error: %@)\n\n", e];
+    }
+
     // 4. Persisted log lines
     [out appendString:@"--- Recent Events ---\n"];
     BOOL anyLog = NO;
@@ -221,6 +392,101 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
 + (void)clearLogsWithJailbreakRoot:(NSString *)jbRoot {
     for (NSString *lp in CDLogFilePaths(jbRoot)) {
         unlink(lp.fileSystemRepresentation);
+    }
+}
+
+@end
+
+#pragma mark - Crash-loop guard / safe mode
+
+static NSString *CDGuardDir(NSString *jbRoot) {
+    return CDResolveJB(jbRoot, @"var/mobile/Library/ChessDaD/diag");
+}
+static NSString *CDSanitizeBundle(NSString *bid) {
+    NSMutableString *o = [NSMutableString string];
+    NSString *s = bid.length ? bid : @"unknown";
+    for (NSUInteger i = 0; i < s.length && i < 200; i++) {
+        unichar c = [s characterAtIndex:i];
+        BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+        [o appendFormat:@"%C", ok ? c : (unichar)'_'];
+    }
+    return o;
+}
+static NSString *CDMarkerPath(NSString *jbRoot, NSString *bid) {
+    return [CDGuardDir(jbRoot) stringByAppendingPathComponent:[NSString stringWithFormat:@"inprogress-%@.txt", CDSanitizeBundle(bid)]];
+}
+static NSString *CDSafeModePath(NSString *jbRoot, NSString *bid) {
+    return [CDGuardDir(jbRoot) stringByAppendingPathComponent:[NSString stringWithFormat:@"safemode-%@.txt", CDSanitizeBundle(bid)]];
+}
+static BOOL CDWriteSync(NSString *path, NSString *text) {
+    NSString *dir = [path stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+    chmod(dir.fileSystemRepresentation, 0777);
+    NSData *d = [text dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return NO;
+    const char *p = (const char *)d.bytes;
+    size_t left = d.length;
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        p += n; left -= (size_t)n;
+    }
+    fchmod(fd, 0666);
+    fsync(fd);
+    close(fd);
+    return left == 0;
+}
+static NSString *CDReadSmall(NSString *path) {
+    NSString *s = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+@implementation CDLogger (CrashLoopGuard)
+
++ (void)markStageInProgress:(NSString *)stage bundleID:(NSString *)bundleID {
+    @try { CDWriteSync(CDMarkerPath(nil, bundleID), [NSString stringWithFormat:@"%@\n", stage ?: @"unknown"]); } @catch (NSException *e) { (void)e; }
+}
++ (void)clearStageMarkerForBundleID:(NSString *)bundleID {
+    @try { unlink(CDMarkerPath(nil, bundleID).fileSystemRepresentation); } @catch (NSException *e) { (void)e; }
+}
++ (NSString *)evaluateCrashLoopForBundleID:(NSString *)bundleID {
+    @try {
+        NSString *marker = CDMarkerPath(nil, bundleID);
+        if (access(marker.fileSystemRepresentation, F_OK) != 0) return nil;
+        NSString *stage = CDReadSmall(marker);
+        if (!stage.length) stage = @"unknown";
+        CDWriteSync(CDSafeModePath(nil, bundleID), [NSString stringWithFormat:@"%@\n", stage]);
+        unlink(marker.fileSystemRepresentation);
+        return stage;
+    } @catch (NSException *e) { (void)e; return nil; }
+}
++ (BOOL)isSafeModeForBundleID:(NSString *)bundleID {
+    return access(CDSafeModePath(nil, bundleID).fileSystemRepresentation, F_OK) == 0;
+}
++ (NSString *)safeModeStageForBundleID:(NSString *)bundleID {
+    return CDReadSmall(CDSafeModePath(nil, bundleID));
+}
++ (void)resetSafeModeForBundleID:(NSString *)bundleID {
+    unlink(CDSafeModePath(nil, bundleID).fileSystemRepresentation);
+    unlink(CDMarkerPath(nil, bundleID).fileSystemRepresentation);
+}
++ (NSArray<NSString *> *)safeModeBundleIDsWithJailbreakRoot:(NSString *)jbRoot {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:CDGuardDir(jbRoot) error:NULL]) {
+        if ([f hasPrefix:@"safemode-"] && [f hasSuffix:@".txt"]) {
+            [out addObject:[f substringWithRange:NSMakeRange(9, f.length - 13)]];
+        }
+    }
+    return out;
+}
++ (void)resetAllSafeModesWithJailbreakRoot:(NSString *)jbRoot {
+    NSString *dir = CDGuardDir(jbRoot);
+    for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL]) {
+        if ([f hasPrefix:@"safemode-"] || [f hasPrefix:@"inprogress-"]) {
+            unlink([dir stringByAppendingPathComponent:f].fileSystemRepresentation);
+        }
     }
 }
 

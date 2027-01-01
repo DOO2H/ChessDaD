@@ -30,13 +30,13 @@ static NSString *Norm(NSString *s) {
 }
 static BOOL Has(NSString *s, NSString *p) { return [s rangeOfString:p].location != NSNotFound; }
 static BOOL ValidBundleID(NSString *s) {
+    // Accept unusual bundle identifiers (Unicode letters, etc.). Only reject empty, overlong,
+    // path separators, "..", and control characters (which could break plist/filter handling).
     if (![s isKindOfClass:[NSString class]] || s.length < 1 || s.length > 255) return NO;
     if ([s containsString:@".."] || [s containsString:@"/"]) return NO;
     for (NSUInteger i = 0; i < s.length; i++) {
         unichar c = [s characterAtIndex:i];
-        BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
-        if (!ok) return NO;
+        if (c < 0x20 || c == 0x7f) return NO;
     }
     return YES;
 }
@@ -168,7 +168,10 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
     ];
     d.scanDirectories=@[
         [appRoot stringByAppendingPathComponent:@"var/containers/Bundle/Application"],
-        [appRoot stringByAppendingPathComponent:@"Applications"]
+        [appRoot stringByAppendingPathComponent:@"Applications"],
+        [appRoot stringByAppendingPathComponent:@"var/containers/Bundle/trollstore"],
+        [appRoot stringByAppendingPathComponent:@"var/mobile/Containers/Bundle/Application"],
+        [appRoot stringByAppendingPathComponent:@"var/jb/Applications"]
     ];
 #if !__has_feature(objc_arc)
     return [d autorelease];
@@ -195,12 +198,18 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
         jbJoin(@"usr/libexec/chessdad-binding.plist")
     ];
     NSMutableArray *dirs=[NSMutableArray array];
-    for(NSString *p in @[rootfs(@"/var/containers/Bundle/Application"),
-                         jbroot(@"/var/containers/Bundle/Application"),
-                         @"/var/containers/Bundle/Application",
-                         rootfs(@"/Applications"),
+    for(NSString *p in @[@"/var/containers/Bundle/Application",
+                         rootfs(@"/var/containers/Bundle/Application"),
                          @"/Applications",
-                         jbroot(@"/Applications")]) {
+                         rootfs(@"/Applications"),
+                         jbroot(@"/Applications"),
+                         // TrollStore / sideload locations (read Info.plist on disk directly)
+                         rootfs(@"/var/containers/Bundle/trollstore"),
+                         @"/var/containers/Bundle/trollstore",
+                         rootfs(@"/var/mobile/Containers/Bundle/Application"),
+                         @"/var/mobile/Containers/Bundle/Application",
+                         rootfs(@"/var/jb/Applications"),
+                         @"/var/jb/Applications"]) {
         if(p.length&&![dirs containsObject:p])[dirs addObject:p];
     }
     d.scanDirectories=dirs;
@@ -258,7 +267,7 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
 + (BOOL)isBlockedAppAtPath:(NSString *)appPath info:(NSDictionary *)info {
     NSString *bid=S(info,@"CFBundleIdentifier");
     NSString *exe=S(info,@"CFBundleExecutable");
-    if([self isBlockedBundleID:bid executable:exe])return YES;
+    if([info isKindOfClass:[NSDictionary class]] && [self isBlockedBundleID:bid executable:exe])return YES;
 
     // Known blocked Chess.com container UUID on device (even if Info.plist was renamed/repacked).
     if([appPath isKindOfClass:[NSString class]] && appPath.length) {
@@ -301,25 +310,8 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
                Has(nm,@"chess24")||Has(nm,@"chessable")||Has(nm,@"chess universe"))
                 return YES;
         }
-        if([exe.lowercaseString isEqualToString:@"chess"]) {
-            // If executable is literally "Chess" and Info.plist carries Chess.com markers
-            if(Has(dn,@"play & learn")||Has(bn,@"play & learn")||
-               Has(dn,@"chess - play")||Has(bn,@"chess - play"))
-                return YES;
-            if([urlTypes isKindOfClass:[NSArray class]]) {
-                for(id item in (NSArray *)urlTypes) {
-                    if(![item isKindOfClass:[NSDictionary class]])continue;
-                    id schemes=[(NSDictionary *)item objectForKey:@"CFBundleURLSchemes"];
-                    if([schemes isKindOfClass:[NSArray class]]) {
-                        for(id sc in (NSArray *)schemes) {
-                            if(![sc isKindOfClass:[NSString class]])continue;
-                            NSString *ls=[(NSString *)sc lowercaseString];
-                            if([ls isEqualToString:@"chess"]||Has(ls,@"chesscom"))return YES;
-                        }
-                    }
-                }
-            }
-        }
+        // NOTE: executable name "Chess" or a generic "chess" URL scheme is NOT a Chess.com marker;
+        // a separate offline app may legitimately use them. Only Chess.com-specific markers block.
     }
     return NO;
 }
@@ -371,16 +363,33 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
     return [self scoreForBundleID:bid executable:exe]>=65;
 }
 
+static NSString *NormalizeAppPath(NSString *p) {
+    if (![p isKindOfClass:[NSString class]] || !p.length) return @"";
+    // Strip doubled roothide jbroot prefix: /.jbroot-<HEX>/var/containers/Bundle/Application/... -> /var/containers/Bundle/Application/...
+    NSRange jbRange = [p rangeOfString:@"/.jbroot-"];
+    if (jbRange.location != NSNotFound) {
+        NSRange tail = [p rangeOfString:@"/var/containers/Bundle/Application/"
+                                options:0
+                                  range:NSMakeRange(jbRange.location, p.length - jbRange.location)];
+        if (tail.location != NSNotFound) {
+            return [p substringFromIndex:tail.location];
+        }
+    }
+    return p;
+}
+
 - (void)addApp:(NSString *)app to:(NSMutableArray *)out seen:(NSMutableSet *)seen {
+    app = NormalizeAppPath(app);
     NSDictionary *info=ReadDict([app stringByAppendingPathComponent:@"Info.plist"]);
     if(!info)return;
     NSString *bid=S(info,@"CFBundleIdentifier");
     NSString *exe=S(info,@"CFBundleExecutable");
     if([CDAppDiscovery isBlockedAppAtPath:app info:info])return;
-    if([seen containsObject:bid.lowercaseString])return;
+    NSString *seenKey=bid.length?bid.lowercaseString:[@"path:" stringByAppendingString:app.lowercaseString];
+    if([seen containsObject:seenKey])return;
     NSString *packageType=S(info,@"CFBundlePackageType");
     if(packageType.length&&![packageType isEqualToString:@"APPL"])return;
-    [seen addObject:bid.lowercaseString];
+    [seen addObject:seenKey];
 
     NSInteger score=[CDAppDiscovery scoreForBundleID:bid executable:exe];
 
@@ -426,21 +435,27 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
                      @"isSystemApp":@(isSystem)}];
 }
 
-- (NSArray<NSDictionary *> *)availableApps {
-    NSMutableArray *out=[NSMutableArray array];
-    NSMutableSet *seen=[NSMutableSet set];
+// Collect every *.app bundle under root, up to 3 levels deep (root/X.app, root/UUID/X.app,
+// root/UUID/Wrapper/X.app, root/UUID/Payload/X.app). Reads the filesystem directly.
+static void CollectApps(NSString *dir, int depth, NSMutableArray<NSString *> *found) {
     NSFileManager *fm=[NSFileManager defaultManager];
-    for(NSString *root in self.scanDirectories) {
-        for(NSString *container in Sorted(root)) {
-            NSString *p=[root stringByAppendingPathComponent:container];
-            BOOL dir=NO;
-            if(![fm fileExistsAtPath:p isDirectory:&dir]||!dir)continue;
-            if([container hasSuffix:@".app"]) {[self addApp:p to:out seen:seen];continue;}
-            for(NSString *entry in Sorted(p))
-                if([entry hasSuffix:@".app"])
-                    [self addApp:[p stringByAppendingPathComponent:entry] to:out seen:seen];
+    for(NSString *entry in Sorted(dir)) {
+        if([entry hasPrefix:@"."])continue;
+        NSString *p=[dir stringByAppendingPathComponent:entry];
+        BOOL isDir=NO;
+        if(![fm fileExistsAtPath:p isDirectory:&isDir]||!isDir)continue;
+        if([entry hasSuffix:@".app"]) {
+            if(![found containsObject:p])[found addObject:p];
+            continue;
         }
+        if([entry hasPrefix:@".jbroot-"])continue; // jailbreak root lives inside the Application container
+        if(depth<3)CollectApps(p,depth+1,found);
     }
+}
+
+- (NSArray<NSString *> *)allAppBundlePaths {
+    NSMutableArray<NSString *> *found=[NSMutableArray array];
+    for(NSString *root in self.scanDirectories) CollectApps(root,1,found);
 #ifdef __APPLE__
     @try {
         dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
@@ -457,10 +472,8 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
                         if (![proxy respondsToSelector:urlSel]) continue;
                         id u = ((id (*)(id, SEL))objc_msgSend)(proxy, urlSel);
                         if ([u isKindOfClass:[NSURL class]]) {
-                            NSString *bp = [(NSURL *)u path];
-                            if (bp.length && [bp hasSuffix:@".app"]) {
-                                [self addApp:bp to:out seen:seen];
-                            }
+                            NSString *bp = NormalizeAppPath([(NSURL *)u path]);
+                            if (bp.length && [bp hasSuffix:@".app"] && ![found containsObject:bp]) [found addObject:bp];
                         }
                     }
                 }
@@ -468,6 +481,15 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
         }
     } @catch (NSException *e) { (void)e; }
 #endif
+    return found;
+}
+
+- (NSArray<NSDictionary *> *)availableApps {
+    NSMutableArray *out=[NSMutableArray array];
+    NSMutableSet *seen=[NSMutableSet set];
+    for(NSString *p in [self allAppBundlePaths]) [self addApp:p to:out seen:seen];
+    goto sortApps;
+sortApps:
     for(NSUInteger i=1;i<out.count;i++) {
         NSDictionary *item=[out objectAtIndex:i];
         NSUInteger j=i;
@@ -482,6 +504,108 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
         [out replaceObjectAtIndex:j withObject:item];
     }
     return out;
+}
+
++ (NSString *)hiddenReasonForAppAtPath:(NSString *)appPath info:(NSDictionary *)info {
+    if(![info isKindOfClass:[NSDictionary class]])return @"hidden: Info.plist missing or unreadable";
+    NSString *bid=S(info,@"CFBundleIdentifier");
+    NSString *exe=S(info,@"CFBundleExecutable");
+    NSString *lp=[appPath isKindOfClass:[NSString class]]?appPath.lowercaseString:@"";
+    if(Has(lp,@"9382a3fc-efb8-4307-9c3b-36facba48acf"))return @"blocked: Chess.com UUID";
+    if(!bid.length)return @"hidden: missing CFBundleIdentifier";
+    if(!ValidBundleID(bid))return @"hidden: invalid CFBundleIdentifier (path characters)";
+    NSString *l=bid.lowercaseString;
+    if([l hasPrefix:@"com.chess."]||[l isEqualToString:@"com.chess.iphone"])return @"blocked: com.chess.* id";
+    if([CDAppDiscovery isBlockedBundleID:bid])return [NSString stringWithFormat:@"blocked: online/system bundle id %@",bid];
+    if([CDAppDiscovery isBlockedBundleID:bid executable:exe])return [NSString stringWithFormat:@"blocked: online executable name %@",exe];
+    if([info isKindOfClass:[NSDictionary class]]) {
+        NSArray *blockedTokens=@[@"chesscom",@"com.chess.",@"chess.com",@"lichess",
+                                 @"chess24",@"playmagnus",@"chessable",@"chessuniverse"];
+        for(NSString *key in @[@"CFBundleURLTypes",@"NSUserActivityTypes"]) {
+            id v=[info objectForKey:key];
+            if(![v isKindOfClass:[NSArray class]])continue;
+            for(id item in (NSArray *)v) {
+                NSArray *vals=nil;
+                if([key isEqualToString:@"CFBundleURLTypes"]) {
+                    if([item isKindOfClass:[NSDictionary class]])vals=[(NSDictionary *)item objectForKey:@"CFBundleURLSchemes"];
+                } else if([item isKindOfClass:[NSString class]]) vals=@[item];
+                if(![vals isKindOfClass:[NSArray class]])continue;
+                for(id sc in vals) {
+                    if(![sc isKindOfClass:[NSString class]])continue;
+                    NSString *ls=[(NSString *)sc lowercaseString];
+                    for(NSString *tok in blockedTokens)if(Has(ls,tok))
+                        return [NSString stringWithFormat:@"blocked: %@ %@", [tok isEqualToString:@"chesscom"]?@"chesscom URL scheme":@"online-chess URL/activity", sc];
+                }
+            }
+        }
+        NSString *dn=S(info,@"CFBundleDisplayName").lowercaseString;
+        NSString *bn=S(info,@"CFBundleName").lowercaseString;
+        for(NSString *nm in @[dn,bn]) {
+            if(nm.length&&(Has(nm,@"chess.com")||Has(nm,@"play & learn online")||Has(nm,@"play and learn online")||
+                          Has(nm,@"lichess")||Has(nm,@"chess24")||Has(nm,@"chessable")||Has(nm,@"chess universe")))
+                return @"blocked: Chess.com/online store name";
+        }
+    }
+    NSString *packageType=S(info,@"CFBundlePackageType");
+    if(packageType.length&&![packageType isEqualToString:@"APPL"])
+        return [NSString stringWithFormat:@"hidden: CFBundlePackageType %@ (not APPL)",packageType];
+    if([CDAppDiscovery isBlockedAppAtPath:appPath info:info])return @"blocked: other rule";
+    return nil;
+}
+
+- (NSArray<NSDictionary *> *)appInventory {
+    NSMutableArray *out=[NSMutableArray array];
+    NSMutableDictionary<NSString *,NSString *> *firstPathByID=[NSMutableDictionary dictionary];
+    NSArray *visible=[self availableApps];
+    NSMutableSet *visiblePaths=[NSMutableSet set];
+    for(NSDictionary *a in visible) if([a objectForKey:@"path"])[visiblePaths addObject:[a objectForKey:@"path"]];
+    for(NSString *raw in [self allAppBundlePaths]) {
+        NSString *app=NormalizeAppPath(raw);
+        NSDictionary *info=ReadDict([app stringByAppendingPathComponent:@"Info.plist"]);
+        NSString *bid=S(info,@"CFBundleIdentifier");
+        NSString *reason=[CDAppDiscovery hiddenReasonForAppAtPath:app info:info];
+        if(!reason && bid.length) {
+            NSString *k=bid.lowercaseString;
+            NSString *first=[firstPathByID objectForKey:k];
+            if(first && ![first isEqualToString:app]) reason=[NSString stringWithFormat:@"hidden: duplicate bundle id (already listed from %@)",first];
+            else if(!first) [firstPathByID setObject:app forKey:k];
+        }
+        if(!reason && ![visiblePaths containsObject:app]) reason=@"hidden: not in picker list (unknown)";
+        NSString *display=S(info,@"CFBundleDisplayName");
+        if(!display.length)display=S(info,@"CFBundleName");
+        [out addObject:@{
+            @"path":app?:@"",
+            @"bundleID":bid?:@"",
+            @"displayName":S(info,@"CFBundleDisplayName"),
+            @"bundleName":S(info,@"CFBundleName"),
+            @"executable":S(info,@"CFBundleExecutable"),
+            @"section":[CDAppDiscovery isSystemAppPath:app]?@"system":@"user",
+            @"status":reason?:@"shown",
+        }];
+        (void)display;
+    }
+    return out;
+}
+
+- (NSString *)discoveredAppsReport {
+    NSArray *inv=[self appInventory];
+    NSMutableString *s=[NSMutableString stringWithFormat:@"--- Discovered Apps (%lu found) ---\n",(unsigned long)inv.count];
+    NSUInteger shown=0;
+    for(NSDictionary *a in inv) {
+        if([[a objectForKey:@"status"] isEqualToString:@"shown"])shown++;
+        [s appendFormat:@"[%@] %@ | id=%@ | display=%@ | name=%@ | exe=%@ | %@\n  path=%@\n",
+            [[a objectForKey:@"section"] isEqualToString:@"system"]?@"system":@"user",
+            [a objectForKey:@"status"],
+            [[a objectForKey:@"bundleID"] length]?[a objectForKey:@"bundleID"]:@"(none)",
+            [[a objectForKey:@"displayName"] length]?[a objectForKey:@"displayName"]:@"(none)",
+            [[a objectForKey:@"bundleName"] length]?[a objectForKey:@"bundleName"]:@"(none)",
+            [[a objectForKey:@"executable"] length]?[a objectForKey:@"executable"]:@"(none)",
+            @"", [a objectForKey:@"path"]];
+    }
+    [s appendFormat:@"Shown in picker: %lu / %lu\n",(unsigned long)shown,(unsigned long)inv.count];
+    for(NSString *root in self.scanDirectories) [s appendFormat:@"scan root: %@%@\n",root,
+        [[NSFileManager defaultManager] fileExistsAtPath:root]?@"":@" (missing)"];
+    return s;
 }
 
 - (NSArray<NSString *> *)allStatePaths {

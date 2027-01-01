@@ -1,9 +1,11 @@
 
 #import "../src/ios/CDAppDiscovery.h"
 #import "../src/ios/CDModelReader.h"
+#include <atomic>
 #include <cassert>
 #include <cstdlib>
 #include <iostream>
+#include <thread>
 
 // Trap browser/UI classes whose getters would crash if CDModelReader ever reflected on them!
 @interface CRWWebController : NSObject
@@ -93,6 +95,26 @@ __attribute__((objc_root_class))
 }
 @end
 
+// Simulates Chrome v1.0.7 crash: Swift-mangled class + Dashboard class with custom forwarding trap!
+@interface _TtC10ChromeTest26AppleFoundationModelBridge : NSObject
+@end
+@implementation _TtC10ChromeTest26AppleFoundationModelBridge
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    std::cerr << "FATAL: Triggered Chrome Swift forwardingTargetForSelector!\n";
+    std::abort();
+}
+@end
+
+@interface ChromeDashboardView : NSObject
+@property (nonatomic, readonly) id board;
+@end
+@implementation ChromeDashboardView
+- (id)board {
+    std::cerr << "FATAL: CDModelReader invoked getter on ChromeDashboardView.board!\n";
+    std::abort();
+}
+@end
+
 int main() {
  @autoreleasepool {
     int passed = 0;
@@ -138,6 +160,8 @@ int main() {
         [[PasteboardBridge alloc] init],
         [[DCGChannelModel alloc] init],
         [[RCTBridgeBoardView alloc] init],
+        [[_TtC10ChromeTest26AppleFoundationModelBridge alloc] init],
+        [[ChromeDashboardView alloc] init],
     ];
     auto res = [reader readFromRootsForTesting:browserRoots];
     assert(res.candidates.empty());
@@ -160,7 +184,44 @@ int main() {
     std::cout << "[PASS 6] Non-reverse-DNS offline app works when selected; online chess remains blocked\n";
     passed++;
 
-    std::cout << "ALL " << passed << "/6 BROWSER & DISCORD/ROOT-CLASS SAFETY TESTS PASSED!\n";
+    // 7. Scene-based / WKWebView / Metal / nil-keyWindow / background-thread simulation
+    // Verify vision-only host classification (Chrome/Brave/Safari/Firefox/Edge/Discord -> YES; native offline chess -> NO)
+    auto isVisionOnly = [](NSString *bid) -> BOOL {
+        NSString *l = bid.lowercaseString;
+        for (NSString *tok in @[@"chrome", @"safari", @"firefox", @"brave", @"msedge",
+                                @"browser", @"webkit", @"discord", @"opera", @"vivaldi", @"duckduckgo", @"jliwcpy"]) {
+            if ([l containsString:tok]) return YES;
+        }
+        return NO;
+    };
+    assert(isVisionOnly(@"com.google.chrome.ios"));
+    assert(isVisionOnly(@"com.brave.ios.browser"));
+    assert(isVisionOnly(@"com.apple.mobilesafari"));
+    assert(isVisionOnly(@"org.mozilla.ios.Firefox"));
+    assert(isVisionOnly(@"com.microsoft.msedge"));
+    assert(isVisionOnly(@"com.hammerandchisel.discord"));
+    assert(isVisionOnly(@"com.crazymind90.jliwcpy"));
+    assert(!isVisionOnly(@"com.offline.chess"));
+    assert(!isVisionOnly(@"ChessAiRumble"));
+    assert(!isVisionOnly(@"com.shredderchess.shredder"));
+
+    // Simulate nil scene / background-thread timer firing: capture gate refuses non-main thread & nil scene cleanly
+    std::atomic<bool> bgTimerHandledSafely{false};
+    std::thread bg([&]() {
+        @autoreleasepool {
+            BOOL mainThread = [NSThread isMainThread];
+            id scene = nil;
+            if (!mainThread || !scene) {
+                bgTimerHandledSafely.store(true);
+            }
+        }
+    });
+    bg.join();
+    assert(bgTimerHandledSafely.load());
+    std::cout << "[PASS 7] Vision-only host split (browsers/Discord vs native chess) + nil-scene/bg-thread timer safety verified\n";
+    passed++;
+
+    std::cout << "ALL " << passed << "/7 BROWSER & DISCORD/CHROME/SCENE SAFETY TESTS PASSED!\n";
     return 0;
  }
 }

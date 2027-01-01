@@ -280,6 +280,11 @@ using namespace chessdad;
 
 @implementation CDOverlayWindow
 
+- (BOOL)canBecomeKeyWindow {
+    // Never steal key window or first responder from the host application.
+    return NO;
+}
+
 - (instancetype)initWithWindowScene:(nullable UIWindowScene *)scene {
     CGRect bounds = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
     if (scene) {
@@ -641,6 +646,9 @@ using namespace chessdad;
 
 - (void)toggleMenu:(id)sender {
     @try {
+        if (sender && [self.actionDelegate respondsToSelector:@selector(overlayDidTapFloatingButton)]) {
+            [self.actionDelegate overlayDidTapFloatingButton];
+        }
         if (!self.currentConfig || !self.currentConfig.enabled) {
             self.menuCard.hidden = YES;
             self.floatingButton.hidden = YES;

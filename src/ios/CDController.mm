@@ -47,6 +47,10 @@ using namespace chessdad;
     std::atomic<uint64_t>             _scopeEpoch;
     std::atomic<bool>                 _suspended;
     std::atomic<bool>                 _refreshDisplay;
+    std::atomic<bool>                 _userActivatedCapture;
+    NSTimeInterval                    _lastCaptureTime;
+    std::atomic<bool>                 _safeMode;
+    std::atomic<int>                  _pendingStages;
     RGBImage                          _lastOCRImage;
     MoveList                          _cachedOCR;
     NSTimeInterval                    _lastOCRTime;
@@ -226,6 +230,10 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         _scopeEpoch.store(0);
         _suspended.store(false);
         _refreshDisplay.store(false);
+        _userActivatedCapture.store(false);
+        _lastCaptureTime = 0;
+        _safeMode.store(false);
+        _pendingStages.store(0);
         _modelReader = [[CDModelReader alloc] init];
     }
     return self;
@@ -235,19 +243,49 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     if (self.started) return;
     if ([CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication]) return;
     self.started = YES;
+    NSString *guardBid = NSBundle.mainBundle.bundleIdentifier ?: @"unknown";
+    NSString *crashedStage = [CDLogger evaluateCrashLoopForBundleID:guardBid];
+    if (crashedStage.length) {
+        CDLog(@"SAFE", @"SAFE MODE: previous crash at stage %@", crashedStage);
+    }
+    if ([CDLogger isSafeModeForBundleID:guardBid]) {
+        _safeMode.store(true);
+        CDLog(@"SAFE", @"SAFE MODE active for %@ (previous crash at stage %@) — capture/reflection disabled; reset from Settings > سجل التشخيص",
+              guardBid, [CDLogger safeModeStageForBundleID:guardBid] ?: @"unknown");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self registerDarwinNotifications];
+            if ([CDConfig sharedConfig].enabled) {
+                [self attachOverlayWindow];
+                BOOL ar = ([CDConfig sharedConfig].language == 0);
+                NSString *stage = [CDLogger safeModeStageForBundleID:guardBid] ?: @"?";
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [self.overlay showStatusToast:ar
+                        ? [NSString stringWithFormat:@"وضع الأمان: كراش سابق عند %@. أعد الضبط من الإعدادات", stage]
+                        : [NSString stringWithFormat:@"Safe mode: previous crash at %@. Reset from Settings", stage]];
+                });
+            }
+        });
+        return;
+    }
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil
+                                                  usingBlock:^(NSNotification *n) {
+        (void)n;
+        [CDLogger clearStageMarkerForBundleID:guardBid];
+    }];
 
     // Load saved calibration for this bundle
     [self loadCalibration];
 
     CDConfig *cfg = [CDConfig sharedConfig];
-    CDLog(@"CTRL", @"startIfAllowed bundle=%@ enabled=%d", NSBundle.mainBundle.bundleIdentifier ?: @"nil", cfg.enabled ? 1 : 0);
-    // Never load Stockfish 19 + 94MB NNUE on app launch (prevents Jetsam kills in browsers/non-chess apps).
-    // Engine initializes lazily only when a real chess board is detected or the user triggers analysis.
+    BOOL visionOnly = [CDScopeGuard isVisionOnlyHost];
+    CDLog(@"CTRL", @"startIfAllowed bundle=%@ enabled=%d visionOnly=%d",
+          NSBundle.mainBundle.bundleIdentifier ?: @"nil", cfg.enabled ? 1 : 0, visionOnly ? 1 : 0);
+    // Never load Stockfish 19 + NNUE or start automatic capture timer on app launch.
+    // Attach the floating button safely; capture/analysis starts only when the user taps the floating button once.
     dispatch_async(dispatch_get_main_queue(), ^{
         [self registerDarwinNotifications];
         if (cfg.enabled) {
             [self attachOverlayWindow];
-            [self startHeartbeatTimer];
         }
     });
 }
@@ -261,6 +299,8 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         return;
     }
     if (_engineReady.load() || _engineInitInFlight.exchange(true)) return;
+    [CDLogger markStageInProgress:@"engine.init" bundleID:NSBundle.mainBundle.bundleIdentifier ?: @"unknown"];
+    CDLogBreadcrumb(@"engine.init.begin");
     CDLog(@"ENGINE", @"Starting lazy Stockfish 19 + NNUE init after board detection");
     dispatch_async(self.engineQueue, ^{
         if (self->_engineReady.load() && self->_engine && self->_engine->isInitialized()) {
@@ -273,6 +313,8 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         self->_engineReady.store(ready);
         self->_engineInitAttempted.store(true);
         self->_engineInitInFlight.store(false);
+        CDLogBreadcrumb(ready ? @"engine.init.ok" : @"engine.init.fail");
+        // Leave the marker: the capture cycle that started the engine clears it when the cycle ends.
         if (ready) {
             CDLog(@"ENGINE", @"Stockfish 19 + NNUE initialized OK (%@)", nnue ?: @"nil");
             self.engineErrorMessage = nil;
@@ -301,15 +343,36 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 }
 
 - (void)attachOverlayWindow {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self attachOverlayWindow]; });
+        return;
+    }
     if (self.overlay) return;
     @try {
         UIWindow *host = [CDBoardCapture findHostGameWindow];
         UIWindowScene *scene = host ? host.windowScene : nil;
+        if (!scene) {
+            for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+                if (s.activationState == UISceneActivationStateForegroundActive &&
+                    [s isKindOfClass:[UIWindowScene class]]) {
+                    scene = (UIWindowScene *)s;
+                    break;
+                }
+            }
+        }
+        if (!scene) {
+            CDLog(@"OVERLAY", @"No active UIWindowScene yet — deferring overlay attach");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (!self.overlay && [CDConfig sharedConfig].enabled) [self attachOverlayWindow];
+            });
+            return;
+        }
         CDConfig *cfg = [CDConfig sharedConfig];
         self.overlay = [[CDOverlayWindow alloc] initWithWindowScene:scene];
         self.overlay.actionDelegate = self;
         [self.overlay applyConfig:cfg];
-        CDLog(@"OVERLAY", @"Overlay attached (enabled=%d)", cfg.enabled ? 1 : 0);
+        CDLogBreadcrumb(@"overlay.attached");
+        CDLog(@"OVERLAY", @"Overlay attached (enabled=%d scene=%p)", cfg.enabled ? 1 : 0, (__bridge void *)scene);
     } @catch (NSException *e) {
         CDLog(@"ERROR", @"attachOverlayWindow exception: %@", e);
         NSLog(@"[ChessDaD] attachOverlayWindow exception guarded: %@", e);
@@ -328,8 +391,10 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             if (cfg.enabled) {
                 self->_suspended.store(false);
                 self->_engineErrorShown.store(false);
-                [self startHeartbeatTimer];
-                [self performCaptureCycle];
+                if (self->_userActivatedCapture.load()) {
+                    [self startHeartbeatTimer];
+                    [self performCaptureCycle];
+                }
             } else {
                 [self suspendAnalysis];
             }
@@ -344,9 +409,14 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 }
 
 - (void)startHeartbeatTimer {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self startHeartbeatTimer]; });
+        return;
+    }
     [self.pollTimer invalidate];
-    // Light 450ms fallback poll; primary updates are triggered immediately by touch-end & CALayer hooks
-    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.45
+    if (!_userActivatedCapture.load()) return;
+    // Light 600ms poll once user activates capture via the floating button
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.60
                                                       target:self
                                                     selector:@selector(performCaptureCycle)
                                                     userInfo:nil
@@ -507,7 +577,16 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 }
 
 - (void)performCaptureCycle {
-    if(!self.started)return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self performCaptureCycle]; });
+        return;
+    }
+    if (!self.started || !_userActivatedCapture.load() || _safeMode.load()) return;
+    NSTimeInterval now = CACurrentMediaTime();
+    if (_lastCaptureTime > 0 && (now - _lastCaptureTime) < 0.45) return;
+    _lastCaptureTime = now;
+
+    CDLogBreadcrumb(@"capture.timer.fire");
     CDConfig *cfg = [CDConfig sharedConfig];
     if(!cfg.diagnosticsEnabled) {
         NSString *marker=[[CDPaths diagnosticsDir] stringByAppendingPathComponent:@".captured"];
@@ -518,22 +597,37 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         [self suspendAnalysis];
         return;
     }
+    CDLogBreadcrumb(@"capture.host.window");
     UIWindow *host = [CDBoardCapture findHostGameWindow];
     if (!host) return;
     if (!self.overlay) [self attachOverlayWindow];
 
-    // Hard scope check: pause automatically if an in-app online/PvP screen is visible
+    BOOL visionOnly = [CDScopeGuard isVisionOnlyHost];
+    CDLogBreadcrumb(@"capture.scope.check");
+    // Hard scope check: pause automatically if blocked or (for native apps) an in-app online/PvP screen is visible
     if ([CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication] ||
-        [CDScopeGuard isOnlinePvPModeVisibleInWindow:host]) {
+        (!visionOnly && [CDScopeGuard isOnlinePvPModeVisibleInWindow:host])) {
         [self suspendAnalysis];
         return;
     }
     _suspended.store(false);
     if(_visionBusy.exchange(true))return;
+    NSString *guardBid = NSBundle.mainBundle.bundleIdentifier ?: @"unknown";
 
-    CGRect viewBoardFrame = [CDBoardCapture findBoardFrameInViewHierarchy:host];
+    CGRect viewBoardFrame = CGRectZero;
+    if (!visionOnly) {
+        [CDLogger markStageInProgress:@"capture.view.frame" bundleID:guardBid];
+        CDLogBreadcrumb(@"capture.view.frame.begin");
+        viewBoardFrame = [CDBoardCapture findBoardFrameInViewHierarchy:host];
+        CDLogBreadcrumb(@"capture.view.frame.end");
+    }
+
+    [CDLogger markStageInProgress:@"capture.snapshot" bundleID:guardBid];
+    CDLogBreadcrumb(@"capture.snapshot.begin");
     RGBImage snap = [CDBoardCapture captureWindowRGB:host];
+    CDLogBreadcrumb(snap.valid() ? @"capture.snapshot.ok" : @"capture.snapshot.empty");
     if (!snap.valid()) {
+        [CDLogger clearStageMarkerForBundleID:guardBid];
         _visionBusy.store(false);
         ++_analysisSeq;
         _hasValidBoard.store(false);
@@ -541,30 +635,37 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         return;
     }
 
-    // Read the application's live model first, always on the main UI thread.
-    NSMutableArray *controllers=[NSMutableArray array];
-    NSMutableArray *views=[NSMutableArray array];
     NSMutableArray *uiTexts=[NSMutableArray array];
-    NSMutableArray *roots=[NSMutableArray array];
-    @try {
-        CDCollectController(host.rootViewController,controllers,0);
-        CDAddRoot(controllers,UIApplication.sharedApplication.delegate);
-        CDAddRoot(controllers,host.windowScene.delegate);
-        CDCollectView(host,host,views,uiTexts,0);
-        [roots addObjectsFromArray:controllers];
-        [roots addObjectsFromArray:views];
-    } @catch (NSException *e) {
-        NSLog(@"[ChessDaD] View/controller scan exception guarded: %@", e);
-    }
     ModelReadResult model;
-    @try {
-        if (_modelReader && [_modelReader isKindOfClass:[CDModelReader class]] &&
-            [_modelReader respondsToSelector:@selector(readFromRoots:)]) {
-            model=[_modelReader readFromRoots:roots];
+    if (!visionOnly) {
+        // Native chess apps: guarded view collection + safe NSObject-checked model reading
+        [CDLogger markStageInProgress:@"capture.view.collect" bundleID:guardBid];
+        CDLogBreadcrumb(@"capture.view.collect.begin");
+        NSMutableArray *controllers=[NSMutableArray array];
+        NSMutableArray *views=[NSMutableArray array];
+        NSMutableArray *roots=[NSMutableArray array];
+        @try {
+            CDCollectController(host.rootViewController,controllers,0);
+            CDAddRoot(controllers,UIApplication.sharedApplication.delegate);
+            CDAddRoot(controllers,host.windowScene.delegate);
+            CDCollectView(host,host,views,uiTexts,0);
+            [roots addObjectsFromArray:controllers];
+            [roots addObjectsFromArray:views];
+        } @catch (NSException *e) {
+            CDLog(@"ERROR", @"View/controller scan exception guarded: %@", e);
         }
-    } @catch(NSException *e) {
-        CDLog(@"ERROR", @"ModelReader exception guarded: %@", e);
-        NSLog(@"[ChessDaD] ModelReader caught exception: %@", e);
+        CDLogBreadcrumb(@"capture.view.collect.end");
+        [CDLogger markStageInProgress:@"capture.reflect" bundleID:guardBid];
+        CDLogBreadcrumb(@"capture.reflect.begin");
+        @try {
+            if (_modelReader && [_modelReader isKindOfClass:[CDModelReader class]] &&
+                [_modelReader respondsToSelector:@selector(readFromRoots:)]) {
+                model=[_modelReader readFromRoots:roots];
+            }
+        } @catch(NSException *e) {
+            CDLog(@"ERROR", @"ModelReader exception guarded: %@", e);
+        }
+        CDLogBreadcrumb(@"capture.reflect.end");
     }
 
     TrackerInput input;
@@ -586,10 +687,18 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             diagnosticReport=[_modelReader discoveryReport];
     }
     uint64_t epoch=_scopeEpoch.load();
+    _pendingStages.store(1);
+    [CDLogger markStageInProgress:@"capture.vision.detect" bundleID:guardBid];
 
     dispatch_async(self.visionQueue, ^{
         if(self->_scopeEpoch.load()!=epoch||self->_suspended.load()) {
             self->_visionBusy.store(false);
+            if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
+            return;
+        }
+        if(self->_scopeEpoch.load()!=epoch||self->_suspended.load()) {
+            self->_visionBusy.store(false);
+            if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
             return;
         }
         BoardRect hint;
@@ -632,7 +741,9 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
         if(self->_resync.exchange(false))self->_tracker.requestResync();
         bool force=self->_forceCalibration.exchange(false);
+        CDLogBreadcrumb(@"capture.vision.detect.begin");
         TrackerResult result=self->_tracker.process(snap,hint,combined,force);
+        CDLogBreadcrumb(result.accepted ? @"capture.vision.detect.board" : @"capture.vision.detect.none");
 
         if(result.recalibrated)[self saveCalibration];
         if(diagnosticReport)[self writeDiagnostics:diagnosticReport image:snap rect:result.rect
@@ -640,6 +751,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
         if(self->_scopeEpoch.load()!=epoch||self->_suspended.load()) {
             self->_visionBusy.store(false);
+            if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
             return;
         }
         if(!result.accepted) {
@@ -655,6 +767,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
                 }
             });
             self->_visionBusy.store(false);
+            if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
             return;
         }
 
@@ -662,7 +775,10 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         self->_hasValidBoard.store(true);
         BoardRect rect=result.rect;
         BOOL white=result.whiteAtBottom;
+        self->_pendingStages.fetch_add(1);
         dispatch_async(dispatch_get_main_queue(), ^{
+            [CDLogger markStageInProgress:@"capture.overlay.draw" bundleID:guardBid];
+            CDLogBreadcrumb(@"capture.overlay.draw.begin");
             self.overlay.boardFrame=CGRectMake(rect.x,rect.y,rect.size,rect.size);
             CDConfig *live=[CDConfig sharedConfig];
             if(live.whiteAtBottom!=white) {
@@ -673,6 +789,8 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
                 BOOL ar=live.language==0;
                 [self.overlay showStatusToast:ar?@"تمت المعايرة بنجاح ✓":@"Calibration saved ✓"];
             }
+            CDLogBreadcrumb(@"capture.overlay.draw.end");
+            if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
         });
 
         if(result.newGame) {
@@ -699,6 +817,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         bool refresh=self->_refreshDisplay.exchange(false);
         if(result.changed||force||refresh)[self triggerAnalysisForCurrentBoard];
         self->_visionBusy.store(false);
+        if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
     });
 }
 
@@ -848,11 +967,35 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
 #pragma mark - CDOverlayActionDelegate
 
+- (void)overlayDidTapFloatingButton {
+    if (_safeMode.load()) {
+        BOOL ar = ([CDConfig sharedConfig].language == 0);
+        NSString *stage = [CDLogger safeModeStageForBundleID:NSBundle.mainBundle.bundleIdentifier ?: @"unknown"] ?: @"?";
+        [self.overlay showStatusToast:ar
+            ? [NSString stringWithFormat:@"وضع الأمان: كراش سابق عند %@. أعد الضبط من الإعدادات", stage]
+            : [NSString stringWithFormat:@"Safe mode: previous crash at %@. Reset from Settings", stage]];
+        return;
+    }
+    if (!_userActivatedCapture.exchange(true)) {
+        CDLogBreadcrumb(@"user.armed.capture");
+        CDLog(@"CTRL", @"User tapped floating button — capture armed (visionOnly=%d)",
+              [CDScopeGuard isVisionOnlyHost] ? 1 : 0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([CDConfig sharedConfig].enabled) {
+                [self startHeartbeatTimer];
+                [self scheduleDebouncedCapture:0.20];
+            }
+        });
+    }
+}
+
 - (void)overlayDidChangeConfig:(CDConfig *)config {
     if (!config.enabled) {
         [self suspendAnalysis];
         return;
     }
+    if (_safeMode.load()) return;
+    _userActivatedCapture.store(true);
     _suspended.store(false);
     _engineErrorShown.store(false);
     _engineInitAttempted.store(false);

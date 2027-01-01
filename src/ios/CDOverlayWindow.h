@@ -11,6 +11,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)overlayDidRequestCalibrate;
 - (void)overlayDidRequestResync;
 - (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom;
+@optional
+- (void)overlayDidTapFloatingButton;
 @end
 
 @interface CDOverlayWindow : UIWindow

@@ -100,7 +100,8 @@ float AdaptiveVision::boardScore(const RGBImage& im,const BoardRect& r) {
 
 BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
     BoardRect result;
-    if(!im.valid()||im.width<64||im.height<64) return result;
+    if(!im.valid()||im.width<64||im.height<64||im.channels<3) return result;
+    if(im.data.size() < (size_t)im.width*(size_t)im.height*(size_t)im.channels) return result;
     int W=im.width,H=im.height;
     float scale=std::max(1.f,std::min(W,H)/160.f);
     int w=std::max(1,(int)std::floor(W/scale)),h=std::max(1,(int)std::floor(H/scale));

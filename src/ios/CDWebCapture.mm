@@ -27,6 +27,35 @@ static NSTimeInterval gLastSnapshotStart = 0;
     @synchronized (CDTrackedWebViews()) { return CDTrackedWebViews().count; }
 }
 
++ (void)harvestWebViewsInView:(UIView *)view depth:(int)depth budget:(int *)budget {
+    if (!view || !budget || *budget <= 0 || depth > 18) return;
+    @try {
+        (*budget)--;
+        if (CDObjectIsKindOfClassNamed(view, "WKWebView")) [self noteWebView:view];
+        NSArray *subs = nil;
+        if ([view respondsToSelector:@selector(subviews)]) subs = ((UIView *)view).subviews;
+        int n = 0;
+        for (UIView *sub in subs) {
+            if (++n > 50 || *budget <= 0) break;
+            [self harvestWebViewsInView:sub depth:depth + 1 budget:budget];
+        }
+    } @catch (NSException *e) { (void)e; }
+}
+
++ (void)harvestHostWebViews {
+    if (![NSThread isMainThread]) return;
+    int budget = 400;
+    @try {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if ([NSStringFromClass(w.class) isEqualToString:@"CDOverlayWindow"]) continue;
+                [self harvestWebViewsInView:w depth:0 budget:&budget];
+            }
+        }
+    } @catch (NSException *e) { (void)e; }
+}
+
 + (UIView *)visibleWebViewWithFrame:(CGRect *)frameInScreenOut screenBounds:(CGRect *)screenOut {
     if (![NSThread isMainThread]) return nil;
     NSArray<UIView *> *all;
@@ -63,6 +92,7 @@ static NSTimeInterval gLastSnapshotStart = 0;
         } @catch (NSException *e) { (void)e; }
     }
     int idx = chessdad::pickVisibleWebView(cands);
+    if (idx < 0) idx = chessdad::pickFallbackWebView(cands);
     if (idx < 0) return nil;
     if (frameInScreenOut) *frameInScreenOut = [frames[(NSUInteger)idx] CGRectValue];
     if (screenOut) *screenOut = [screens[(NSUInteger)idx] CGRectValue];
@@ -80,6 +110,10 @@ static NSTimeInterval gLastSnapshotStart = 0;
 
     CGRect frame = CGRectZero, screen = CGRectZero;
     UIView *view = [self visibleWebViewWithFrame:&frame screenBounds:&screen];
+    if (!view) {
+        [self harvestHostWebViews];
+        view = [self visibleWebViewWithFrame:&frame screenBounds:&screen];
+    }
     if (!view) {
         if (reason) *reason = [NSString stringWithFormat:@"no webview (tracked=%lu)", (unsigned long)[self trackedCount]];
         return NO;

@@ -253,6 +253,19 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
         } else if(arraySquares) {
             selected=resolve(im,*arraySquares,in,out);
             out.source="application board array";
+        } else if(tracked_ && lastRect.valid() && rect.valid() &&
+                  std::abs(rect.x - lastRect.x) <= std::max(12, lastRect.size / 10) &&
+                  std::abs(rect.y - lastRect.y) <= std::max(12, lastRect.size / 10) &&
+                  std::abs(rect.size - lastRect.size) <= std::max(12, lastRect.size / 10)) {
+            // Piece templates miss during drags, highlights, and theme shifts. Keep the
+            // locked position and its arrows instead of reporting "no board".
+            out.rect = lastRect;
+            out.accepted = true;
+            out.changed = false;
+            out.whiteAtBottom = calibration.whiteAtBottom;
+            out.source = "held";
+            displayed_ = true;
+            return out;
         } else {
             return refuse("low-confidence board reading");
         }

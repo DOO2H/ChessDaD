@@ -1,4 +1,5 @@
 #include "../src/core/CDStrategyLadder.hpp"
+#include "../src/core/CDWebPick.hpp"
 #include <cassert>
 #include <iostream>
 using namespace chessdad;
@@ -32,6 +33,22 @@ int main() {
         cur = nextStrategy(cur, "capture.snapshot", true);
     }
     ok(cur == Strategy::ManualTap, "repeated crash healing settles safely at screen-only-manual");
+
+    WebCandidate hiddenBoard;
+    hiddenBoard.hasWindow = true;
+    hiddenBoard.hidden = true;
+    hiddenBoard.w = 390;
+    hiddenBoard.h = 390;
+    hiddenBoard.visibleArea = 390 * 390;
+    WebCandidate tiny;
+    tiny.hasWindow = true;
+    tiny.w = 20;
+    tiny.h = 20;
+    tiny.visibleArea = 400;
+    std::vector<WebCandidate> cands = {tiny, hiddenBoard};
+    ok(pickVisibleWebView(cands) < 0, "hidden board is not the strict pick");
+    ok(pickFallbackWebView(cands) == 1, "large attached web view is the fallback pick");
+
     std::cout << "ladder tests passed: " << passed << "\n";
     return 0;
 }

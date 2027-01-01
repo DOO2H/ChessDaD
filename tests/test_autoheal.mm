@@ -77,11 +77,16 @@ int main() {
     [CDAppProfile resetProfilesWithJailbreakRoot:nil];
     ok([CDAppProfile strategyForBundleID:bid visionOnly:YES] == Strategy::WindowSnapshot, "reset returns to default strategy");
 
-    // Non-crash failures: 3 insisted taps demote.
+    // A missing board must not change strategy — that demotion cleared hints after 3 button taps.
     BOOL changed = NO;
-    for (int i = 0; i < 3; i++) changed = [CDAppProfile noteFailureForBundleID:bid kind:@"no board" insisted:YES visionOnly:YES];
-    ok(changed, "3 insisted failing taps demote strategy");
-    ok([CDAppProfile strategyForBundleID:bid visionOnly:YES] == Strategy::WebViewSnapshot, "non-crash demotion goes to wkwebview-snapshot");
+    for (int i = 0; i < 5; i++) changed = [CDAppProfile noteFailureForBundleID:bid kind:@"no board" insisted:YES visionOnly:YES];
+    ok(!changed, "no-board taps do not demote strategy");
+    ok([CDAppProfile strategyForBundleID:bid visionOnly:YES] == Strategy::WindowSnapshot, "strategy unchanged after no-board taps");
+
+    changed = NO;
+    for (int i = 0; i < 3; i++) changed = [CDAppProfile noteFailureForBundleID:bid kind:@"empty snapshot" insisted:YES visionOnly:YES];
+    ok(changed, "3 insisted empty snapshots demote strategy");
+    ok([CDAppProfile strategyForBundleID:bid visionOnly:YES] == Strategy::WebViewSnapshot, "empty-snapshot demotion goes to wkwebview-snapshot");
 
     // Safe send gate
     CDHostProbe *probe = [CDHostProbe new];

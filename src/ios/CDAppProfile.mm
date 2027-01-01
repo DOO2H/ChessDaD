@@ -96,6 +96,33 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
             CDLog(@"HEAL", @"UPGRADE 1.0.12: %@ strategy reset %@ -> %s", bundleID, prev, strategyName(def));
             [CDLogger resetSafeModeForBundleID:bundleID];
         }
+        // v1.0.13: 1.0.12 forced window-snapshot again and a few "no board" taps dropped the
+        // app to screen-only-manual, which then cleared hints. Do not repeat that reset.
+        if ([[m objectForKey:@"schema"] intValue] < 1013) {
+            Strategy cur = CDCurrent(m, visionOnly);
+            BOOL noBoard = NO;
+            for (id item in [m objectForKey:@"history"]) {
+                if ([item isKindOfClass:[NSString class]] && [(NSString *)item containsString:@"no board"]) {
+                    noBoard = YES;
+                    break;
+                }
+            }
+            BOOL webCrashed = [[m objectForKey:@"webSnapshotCrashed"] boolValue];
+            if (cur == Strategy::ManualTap && noBoard && !webCrashed) {
+                BOOL windowCrashed = [[m objectForKey:@"windowSnapshotCrashed"] boolValue];
+                Strategy back = (!visionOnly && !windowCrashed) ? Strategy::WindowSnapshot : Strategy::WebViewSnapshot;
+                [m setObject:[NSString stringWithUTF8String:strategyName(back)] forKey:@"strategy"];
+                [m setObject:@0 forKey:@"failStreak"];
+                [m setObject:@0 forKey:@"insistStreak"];
+                CDAddHistory(m, [NSString stringWithFormat:@"UPGRADE 1.0.13: no-board demotion is not fatal, %s -> %s",
+                                  strategyName(cur), strategyName(back)]);
+                CDLog(@"HEAL", @"UPGRADE 1.0.13: %@ leaving screen-only-manual -> %s", bundleID, strategyName(back));
+            } else {
+                CDAddHistory(m, @"UPGRADE 1.0.13: keep strategy; no-board failures no longer demote");
+            }
+            [m setObject:@1013 forKey:@"schema"];
+            CDSaveProfile(jbRoot, bundleID, m);
+        }
         Strategy s = CDCurrent(m, visionOnly);
         if (![[NSString stringWithUTF8String:strategyName(s)] isEqualToString:[m objectForKey:@"strategy"]]) {
             [m setObject:[NSString stringWithUTF8String:strategyName(s)] forKey:@"strategy"];
@@ -139,9 +166,9 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
         NSMutableDictionary *m = CDLoadProfile(nil, bundleID, visionOnly);
         Strategy cur = CDCurrent(m, visionOnly);
         if (cur == Strategy::ManualTap) return NO;
-        // Passive "no board" checks (e.g., sitting in a menu/lobby before starting a game) must not demote the strategy.
-        BOOL isPassiveNoBoard = (!insisted && [kind isEqualToString:@"no board"]);
-        if (isPassiveNoBoard) return NO;
+        // A missing board is not a broken capture method. Demoting on it made three
+        // floating-button taps switch to screen-only-manual and drop the hints.
+        if ([kind isEqualToString:@"no board"]) return NO;
         int fails = [[m objectForKey:@"failStreak"] intValue] + 1;
         int insist = [[m objectForKey:@"insistStreak"] intValue] + (insisted ? 1 : 0);
         [m setObject:@(fails) forKey:@"failStreak"];

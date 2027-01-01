@@ -29,6 +29,22 @@ inline int pickVisibleWebView(const std::vector<WebCandidate>& c) {
     return best;
 }
 
+// Last resort: a large web view that is attached to a window but was rejected because a
+// container reported hidden/alpha 0 (common for in-app boards). Ignores tiny offscreen views.
+inline int pickFallbackWebView(const std::vector<WebCandidate>& c) {
+    int best = -1;
+    double bestArea = 0;
+    for (size_t i = 0; i < c.size(); ++i) {
+        const WebCandidate& k = c[i];
+        if (!k.hasWindow) continue;
+        if (k.w < 120 || k.h < 120) continue;
+        double area = k.visibleArea > 0 ? k.visibleArea : (k.w * k.h);
+        if (area < 120.0 * 120.0) continue;
+        if (area > bestArea) { bestArea = area; best = (int)i; }
+    }
+    return best;
+}
+
 struct ScreenPlacement {
     int screenW = 0, screenH = 0;  // canvas size in points (1 px per point)
     int dstX = 0, dstY = 0, dstW = 0, dstH = 0; // where the web content goes, in canvas pixels

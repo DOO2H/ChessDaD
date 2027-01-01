@@ -70,9 +70,12 @@ static void CDWriteIntAsyncSafe(int fd, int v) {
     CDWriteAllAsyncSafe(fd, buf);
 }
 
+static volatile sig_atomic_t gCrashOnce = 0;
 static void CDSignalCrashHandler(int sig) {
-    // Only async-signal-safe calls. backtrace() takes the malloc lock and
-    // deadlocks the process when the crash is inside the allocator.
+    // raise() without resetting the disposition re-enters this handler and
+    // freezes the app: the log fills with the same line and the process never returns.
+    if (gCrashOnce) _exit(128 + (sig & 0x7f));
+    gCrashOnce = 1;
     int fd = open(gCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd < 0) fd = open("/tmp/chessdad-dylib.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd >= 0) {
@@ -83,6 +86,7 @@ static void CDSignalCrashHandler(int sig) {
         CDWriteAllAsyncSafe(fd, "\n");
         close(fd);
     }
+    signal(sig, SIG_DFL);
     raise(sig);
 }
 

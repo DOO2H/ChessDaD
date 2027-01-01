@@ -46,11 +46,9 @@ using namespace chessdad;
 }
 
 - (UIColor *)colorForRank:(int)rank alpha:(CGFloat)alpha {
-    CDThemeStyle th = self.config ? self.config.theme : CDThemeStyleMidnight;
     if (rank == 1) {
-        if (th == CDThemeStyleRoyal)   return [UIColor colorWithRed:0.98 green:0.78 blue:0.18 alpha:alpha]; // Pro Gold
-        if (th == CDThemeStyleEmerald) return [UIColor colorWithRed:0.14 green:0.90 blue:0.54 alpha:alpha]; // Bright Emerald
-        return [UIColor colorWithRed:0.16 green:0.86 blue:0.66 alpha:alpha]; // Midnight Mint-Emerald
+        // Best move is always vivid yellow, independent of the theme.
+        return [UIColor colorWithRed:1.0 green:0.92 blue:0.05 alpha:alpha];
     } else if (rank == 2) {
         return [UIColor colorWithRed:0.28 green:0.72 blue:0.99 alpha:alpha]; // Crisp Sky Blue
     }
@@ -394,15 +392,36 @@ using namespace chessdad;
 
     [self drawEvalBar:ctx];
 
-    // Draw MultiPV lines in reverse order (3 -> 2 -> 1) so best move #1 sits crispest on top
+    // Best line last, so the yellow arrow is painted on top. Rank follows the score,
+    // not the order Stockfish happened to emit.
     int maxLines = (int)MIN((NSInteger)_analysis.lines.size(), MAX(1, self.config.multiPV));
-    BOOL showBadges = (maxLines >= 2);
-    for (int i = maxLines - 1; i >= 0; --i) {
-        const PVLine &line = _analysis.lines[i];
+    int order[5];
+    int n = MIN(maxLines, 5);
+    for (int i = 0; i < n; ++i) order[i] = i;
+    for (int i = 1; i < n; ++i) {
+        int key = order[i];
+        int j = i - 1;
+        auto better = [&](int a, int b) {
+            const PVLine &A = _analysis.lines[a];
+            const PVLine &B = _analysis.lines[b];
+            int sa = A.normalizedCp();
+            int sb = B.normalizedCp();
+            return sa > sb;
+        };
+        while (j >= 0 && better(key, order[j])) {
+            order[j + 1] = order[j];
+            --j;
+        }
+        order[j + 1] = key;
+    }
+    BOOL showBadges = (n >= 2);
+    for (int draw = n - 1; draw >= 0; --draw) {
+        int rank = draw + 1;
+        const PVLine &line = _analysis.lines[order[draw]];
         if (line.uciMoves.empty()) continue;
         auto mv = _board.parseUCI(line.uciMoves[0]);
         if (!mv) continue;
-        [self drawMove:*mv onBoard:_board rank:(i + 1) showRankBadge:showBadges isPVPreview:NO ctx:ctx];
+        [self drawMove:*mv onBoard:_board rank:rank showRankBadge:showBadges isPVPreview:NO ctx:ctx];
     }
 
     // Optional PV preview: next 2 plies of best line as subtle dashed arrows

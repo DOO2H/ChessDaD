@@ -151,10 +151,8 @@ bool StockfishWrapper::checkMemoryBudget(uint64_t nnueBytes, int requestedHashMB
     uint64_t slack = availableBytes - nnueBytes - kHeadroomBytes;
     int maxHash = static_cast<int>(slack / kMB);
     if (maxHash < safeHashMB) safeHashMB = std::max(4, maxHash);
-    if (availableBytes < nnueBytes + 110ULL * kMB) {
-        safeThreads = 1;
-        if (safeHashMB > 16) safeHashMB = 16;
-    }
+    if (availableBytes < nnueBytes + 80ULL * kMB) safeThreads = 1;
+    if (safeHashMB > 64) safeHashMB = 64;
     return true;
 }
 
@@ -190,11 +188,13 @@ bool StockfishWrapper::initialize(const std::string& nnuePath) {
         impl_->maxSafeThreads = 3;
     } else {
         constexpr uint64_t kMB = 1024ULL * 1024ULL;
-        uint64_t headroom = nnueBytes + 28ULL * kMB;
+        uint64_t headroom = nnueBytes + 40ULL * kMB;
         int maxH = (availBytes > headroom) ? static_cast<int>((availBytes - headroom) / kMB) : safeHash;
-        if (availBytes < nnueBytes + 110ULL * kMB) maxH = std::min(maxH, 16);
-        impl_->maxSafeHashMB = std::clamp(maxH, safeHash, 64);
-        impl_->maxSafeThreads = safeThreads;
+        if (availBytes < nnueBytes + 56ULL * kMB) maxH = std::min(maxH, 16);
+        else if (availBytes < nnueBytes + 96ULL * kMB) maxH = std::min(maxH, 32);
+        else maxH = std::min(maxH, 64);
+        impl_->maxSafeHashMB = std::clamp(maxH, 16, 64);
+        impl_->maxSafeThreads = (availBytes < nnueBytes + 80ULL * kMB) ? 1 : 2;
     }
 
     ensureSFGlobals();

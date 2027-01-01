@@ -29,6 +29,15 @@ static NSTimeInterval gLastSnapshotStart = 0;
     @synchronized (CDTrackedWebViews()) { return CDTrackedWebViews().count; }
 }
 
++ (BOOL)largeWebSheetIsVisible {
+    CGRect frame = CGRectZero, screen = CGRectZero;
+    UIView *view = [self visibleWebViewWithFrame:&frame screenBounds:&screen];
+    if (!view || screen.size.width < 1 || screen.size.height < 1) return NO;
+    CGFloat area = MAX(0, frame.size.width) * MAX(0, frame.size.height);
+    CGFloat screenArea = screen.size.width * screen.size.height;
+    return area > screenArea * 0.45;
+}
+
 + (void)harvestWebViewsInView:(UIView *)view depth:(int)depth budget:(int *)budget {
     if (!view || !budget || *budget <= 0 || depth > 18) return;
     @try {

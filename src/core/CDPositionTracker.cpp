@@ -136,11 +136,112 @@ Color turnFromVisualEvidence(const RGBImage& im,const BoardRect& rect,
     if((a==Piece::Empty)==(c==Piece::Empty))return Color::None;
     return opposite(pieceColor(a==Piece::Empty?c:a));
 }
+
+// Who is to move in a game that has already started. Input is the 64 squares
+// only, never the rest of the screen. Labels come from positions the tracker
+// has already proved (a played move, the start, or a last-move highlight).
+struct ContinuationNet {
+    float w1[28*12]{};
+    float b1[12]{};
+    float w2[12]{};
+    float b2=0;
+    int seen=0;
+    bool inited=false;
+    void init() {
+        if(inited)return;
+        inited=true;
+        for(int i=0;i<28*12;++i)w1[i]=((i*17)%11-5)*0.02f;
+        for(int j=0;j<12;++j)w2[j]=0.05f;
+    }
+    static void feat(const std::array<Piece,64>& s,float* f) {
+        int c[13]={};
+        for(int i=0;i<64;++i) {
+            int p=(int)s[i];
+            if(p>=0&&p<13)c[p]++;
+        }
+        int n=0;
+        for(int p=1;p<=12;++p)f[n++]=c[p]/8.f;
+        int wr[6]={},br[6]={};
+        for(int i=0;i<64;++i) {
+            int r=i>>3;
+            if(s[i]==Piece::WP&&r>=1&&r<=6)wr[r-1]++;
+            if(s[i]==Piece::BP&&r>=1&&r<=6)br[r-1]++;
+        }
+        for(int i=0;i<6;++i)f[n++]=wr[i]/8.f;
+        for(int i=0;i<6;++i)f[n++]=br[i]/8.f;
+        int wDev=0,bDev=0;
+        for(int i=0;i<64;++i) {
+            Piece p=s[i];
+            if(p==Piece::Empty)continue;
+            int r=i>>3;
+            if(pieceColor(p)==Color::White&&pieceType(p)!=PieceType::Pawn&&pieceType(p)!=PieceType::King&&r>0)wDev++;
+            if(pieceColor(p)==Color::Black&&pieceType(p)!=PieceType::Pawn&&pieceType(p)!=PieceType::King&&r<7)bDev++;
+        }
+        f[n++]=wDev/8.f;
+        f[n++]=bDev/8.f;
+        f[n++]=(possibleCastling(s)&(CR_WK|CR_WQ))?1.f:0.f;
+        f[n++]=(possibleCastling(s)&(CR_BK|CR_BQ))?1.f:0.f;
+    }
+    float forward(const float* f) const {
+        float h[12];
+        for(int j=0;j<12;++j) {
+            float sum=b1[j];
+            for(int i=0;i<28;++i)sum+=w1[i*12+j]*f[i];
+            h[j]=sum>0.f?sum:0.f;
+        }
+        float z=b2;
+        for(int j=0;j<12;++j)z+=w2[j]*h[j];
+        if(z>8.f)return 1.f;
+        if(z<-8.f)return 0.f;
+        return 1.f/(1.f+std::exp(-z));
+    }
+    void learn(const std::array<Piece,64>& sq,float target) {
+        init();
+        float f[28];
+        feat(sq,f);
+        float h[12];
+        for(int j=0;j<12;++j) {
+            float sum=b1[j];
+            for(int i=0;i<28;++i)sum+=w1[i*12+j]*f[i];
+            h[j]=sum>0.f?sum:0.f;
+        }
+        float z=b2;
+        for(int j=0;j<12;++j)z+=w2[j]*h[j];
+        float p=z>8.f?1.f:z<-8.f?0.f:1.f/(1.f+std::exp(-z));
+        float g=2.f*(p-target)*p*(1.f-p);
+        const float lr=0.05f;
+        for(int j=0;j<12;++j)w2[j]=std::clamp(w2[j]-lr*g*h[j],-2.f,2.f);
+        b2=std::clamp(b2-lr*g,-2.f,2.f);
+        if((seen&3)==0) {
+            for(int j=0;j<12;++j) if(h[j]>0.f) {
+                float gj=g*w2[j];
+                b1[j]=std::clamp(b1[j]-lr*gj,-2.f,2.f);
+                for(int i=0;i<28;++i)w1[i*12+j]=std::clamp(w1[i*12+j]-lr*gj*f[i],-2.f,2.f);
+            }
+        }
+        ++seen;
+    }
+    float score(const std::array<Piece,64>& sq) {
+        init();
+        float f[28];
+        feat(sq,f);
+        return forward(f);
+    }
+};
+ContinuationNet gCont;
+
+void learnTurn(const std::array<Piece,64>& sq,Color side) {
+    if(side==Color::White)gCont.learn(sq,1.f);
+    else if(side==Color::Black)gCont.learn(sq,0.f);
+}
 }
 
 std::optional<ChessBoard> PositionTracker::resolve(const RGBImage& im,const std::array<Piece,64>& squares,
                                                    const TrackerInput& in,TrackerResult& out) {
-    if(squares==ChessBoard::startPosition().squares)return ChessBoard::startPosition();
+    if(squares==ChessBoard::startPosition().squares) {
+        learnTurn(squares, Color::White);
+        return ChessBoard::startPosition();
+    }
 
     if(tracked_) {
         if(board.squares==squares)return board;
@@ -150,11 +251,15 @@ std::optional<ChessBoard> PositionTracker::resolve(const RGBImage& im,const std:
             for(const auto& m:d.moves)next=next.applyMove(m);
             if(next.squares==squares) {
                 out.moves=d.moves;
+                learnTurn(squares, next.sideToMove);
                 return next;
             }
         }
         for(auto it=history_.rbegin();it!=history_.rend();++it)
-            if(it->squares==squares)return *it;
+            if(it->squares==squares) {
+                learnTurn(squares, it->sideToMove);
+                return *it;
+            }
 
         for(const auto& ml:in.moves) {
             auto a=ChessMoveList::advance(ml,board,squares);
@@ -166,18 +271,40 @@ std::optional<ChessBoard> PositionTracker::resolve(const RGBImage& im,const std:
         if(m.found)return m.board;
     }
     Color turn=turnFromVisualEvidence(im,out.rect,calibration,squares);
-    if(turn!=Color::None) {
+    auto make=[&](Color side)->std::optional<ChessBoard> {
+        if(side!=Color::White&&side!=Color::Black)return std::nullopt;
         ChessBoard b;
-        b.squares=squares;b.sideToMove=turn;b.castling=possibleCastling(squares);
+        b.squares=squares;b.sideToMove=side;b.castling=possibleCastling(squares);
         b.fullmove=1;
         for(const auto& ml:in.moves) {
             if(!ml.entries.empty()) {
                 const auto& e=ml.entries.back();
                 Color next=e.black?Color::White:Color::Black;
-                if(next==turn)b.fullmove=e.number+(e.black?1:0);
+                if(next==side)b.fullmove=e.number+(e.black?1:0);
             }
         }
-        if(ChessMoveList::validPosition(b))return b;
+        if(!ChessMoveList::validPosition(b))return std::nullopt;
+        return b;
+    };
+    if(turn!=Color::None) {
+        if(auto b=make(turn)) {
+            learnTurn(squares, turn);
+            return b;
+        }
+    }
+    // A game already in progress has no start position and often no highlight.
+    // Accept it immediately so the engine can hint from the current position.
+    auto white=make(Color::White);
+    auto black=make(Color::Black);
+    if(white&&!black)return white;
+    if(black&&!white)return black;
+    if(white&&black) {
+        float p=gCont.score(squares);
+        Color guess=calibration.whiteAtBottom?Color::White:Color::Black;
+        if(gCont.seen>=8 && std::fabs(p-0.5f)>=0.12f)
+            guess=p>=0.5f?Color::White:Color::Black;
+        out.source="resumed game";
+        return guess==Color::White?*white:*black;
     }
     return std::nullopt;
 }

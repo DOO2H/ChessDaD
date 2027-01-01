@@ -12,6 +12,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (void)noteWebView:(UIView *)webView;
 + (NSUInteger)trackedCount;
+// A paywall or ad web sheet. Drawing the host window while one is up crashes.
++ (BOOL)largeWebSheetIsVisible;
 
 // Picks the visible WKWebView (window attached, not hidden, alpha > 0, largest on-screen area).
 // Returns nil if none. Also fills *frameInScreenOut with its frame in screen/window points.

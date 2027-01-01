@@ -23,6 +23,7 @@
 #include <memory>
 #include <algorithm>
 #include <sstream>
+#include <mutex>
 #include <sys/stat.h>
 #include <cmath>
 #include <exception>
@@ -39,6 +40,7 @@ using namespace chessdad;
     std::optional<ChessBoard>         _boardBeforeOpp;
     std::optional<Move>               _lastOppMove;
     AnalysisResult                    _lastAnalysis;
+    std::mutex                        _analysisLock;
     RGBImage                          _lastSnapshot;
     BoardRect                         _lastBoardRect;
     std::atomic<uint64_t>             _analysisSeq;
@@ -249,6 +251,38 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     if(vc.presentedViewController)CDCollectController(vc.presentedViewController,roots,depth+1);
 }
 }
+
+struct SafetyNet {
+    // Starts willing to capture. Repeated covered or no-board frames pull it down,
+    // and then the window snapshot — the call that SIGSEGVs — is not made.
+    float w0 = 0.f, w1 = -1.2f, w2 = -1.2f, b = 1.4f;
+    int negatives = 0;
+    std::mutex lock;
+    float eval(float covered, float missed, float lowMem) const {
+        float z = b + w0 * covered + w1 * missed + w2 * lowMem;
+        if (z > 8.f) return 1.f;
+        if (z < -8.f) return 0.f;
+        return 1.f / (1.f + std::exp(-z));
+    }
+    void learn(float covered, float missed, float lowMem, float target) {
+        std::lock_guard<std::mutex> guard(lock);
+        float p = eval(covered, missed, lowMem);
+        float grad = (p - target) * std::max(0.02f, p * (1.f - p));
+        const float lr = 0.15f;
+        w0 = std::clamp(w0 - lr * grad * covered, -4.f, 4.f);
+        w1 = std::clamp(w1 - lr * grad * missed, -4.f, 4.f);
+        w2 = std::clamp(w2 - lr * grad * lowMem, -4.f, 4.f);
+        b = std::clamp(b - lr * grad, -4.f, 4.f);
+        if (target < 0.5f) ++negatives;
+        else if (negatives > 0) --negatives;
+    }
+    bool shouldSkip(float covered, float missed, float lowMem) {
+        std::lock_guard<std::mutex> guard(lock);
+        if (negatives < 3) return false;
+        return eval(covered, missed, lowMem) < 0.38f;
+    }
+};
+static SafetyNet gSafety;
 
 @implementation CDController
 
@@ -627,7 +661,9 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 }
 
 - (void)restoreVisibleHints {
-    if (_lastAnalysis.lines.empty() || _suspended.load() || _detached.load()) return;
+    if (_suspended.load() || _detached.load()) return;
+    AnalysisResult saved = [self copyLastAnalysis];
+    if (saved.lines.empty()) return;
     _hasValidBoard.store(true);
     void (^apply)(void) = ^{
         if (!self.overlay) [self attachOverlayWindow];
@@ -637,18 +673,48 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             BoardRect r = self->_lastBoardRect;
             self.overlay.boardFrame = CGRectMake(r.x, r.y, r.size, r.size);
         }
-        MoveExplanation exp = MoveExplainer::explainMove(self->_currentBoard, self->_lastAnalysis,
+        MoveExplanation exp = MoveExplainer::explainMove(self->_currentBoard, saved,
                                                           self->_boardBeforeOpp, self->_lastOppMove);
-        [self.overlay updateAnalysis:self->_lastAnalysis board:self->_currentBoard explanation:exp config:cfg];
+        [self.overlay updateAnalysis:saved board:self->_currentBoard explanation:exp config:cfg];
     };
     if ([NSThread isMainThread]) apply();
     else dispatch_async(dispatch_get_main_queue(), apply);
 }
 
+- (AnalysisResult)copyLastAnalysis {
+    std::lock_guard<std::mutex> lock(_analysisLock);
+    return _lastAnalysis;
+}
+
+- (void)storeLastAnalysis:(const AnalysisResult &)res {
+    std::lock_guard<std::mutex> lock(_analysisLock);
+    _lastAnalysis = res;
+}
+
+- (BOOL)hostIsCovered:(UIWindow *)host {
+    if (!host) return NO;
+    @try {
+        UIViewController *root = host.rootViewController;
+        if (root.presentedViewController && !root.presentedViewController.isBeingDismissed) return YES;
+        if (root.transitionCoordinator) return YES;
+        if ([CDWebCapture largeWebSheetIsVisible]) return YES;
+        for (UIWindow *w in host.windowScene.windows) {
+            if (!w || w == host || w.hidden || w.alpha < 0.05) continue;
+            if ([NSStringFromClass(w.class) isEqualToString:@"CDOverlayWindow"]) continue;
+            if (w.bounds.size.height < host.bounds.size.height * 0.55) continue;
+            if (w.bounds.size.width < host.bounds.size.width * 0.70) continue;
+            return YES;
+        }
+    } @catch (NSException *e) {
+        (void)e;
+    }
+    return NO;
+}
+
 - (void)keepHintsAfterBadCapture:(NSString *)guardBid {
     [CDLogger clearStageMarkerForBundleID:guardBid];
     _visionBusy.store(false);
-    if (!_lastAnalysis.lines.empty()) {
+    if (![self copyLastAnalysis].lines.empty()) {
         CDLog(@"SKIP", @"Unusable snapshot — keeping the last hints");
         [self restoreVisibleHints];
         return;
@@ -680,7 +746,9 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         busySince = 0;
     }
     int stable = _stableReads.load();
-    NSTimeInterval minGap = (stable >= 2) ? 0.35 : 0.18;
+    int missedNow = _missedBoardFrames.load();
+    // A paywall, menu or ad is not a board. Sampling it every frame freezes the app.
+    NSTimeInterval minGap = (missedNow >= 2) ? 1.20 : ((stable >= 2) ? 0.35 : 0.18);
     if (!urgent && _lastCaptureTime > 0 && (now - _lastCaptureTime) < minGap) return;
     _lastCaptureTime = now;
 
@@ -707,6 +775,25 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     if (!host) {
         if (urgent) [self restoreVisibleHints];
         return;
+    }
+    if ([self hostIsCovered:host]) {
+        gSafety.learn(1.f, std::min(1.f, _missedBoardFrames.load() / 6.f), 0.f, 0.f);
+        CDLogBreadcrumb(@"capture.modal.skip");
+        if (urgent) [self restoreVisibleHints];
+        return;
+    }
+    {
+        float missedN = std::min(1.f, _missedBoardFrames.load() / 6.f);
+        float lowMem = 0.f;
+#ifdef __APPLE__
+        size_t left = os_proc_available_memory();
+        if (left > 0 && left < (80ull * 1024ull * 1024ull)) lowMem = 1.f;
+#endif
+        if (gSafety.shouldSkip(0.f, missedN, lowMem)) {
+            CDLogBreadcrumb(@"capture.safety.skip");
+            if (urgent) [self restoreVisibleHints];
+            return;
+        }
     }
     if (!self.overlay) [self attachOverlayWindow];
 
@@ -920,6 +1007,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             CDLog(@"ERROR", @"vision process unknown exception");
         }
         if (visionThrew) {
+            gSafety.learn(0.f, 1.f, 0.f, 0.f);
             CDLogBreadcrumb(@"capture.vision.detect.none");
             self->_visionBusy.store(false);
             if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
@@ -927,6 +1015,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             return;
         }
         CDLogBreadcrumb(result.accepted ? @"capture.vision.detect.board" : @"capture.vision.detect.none");
+        gSafety.learn(0.f, result.accepted ? 0.f : std::min(1.f, self->_missedBoardFrames.load() / 6.f), 0.f, result.accepted ? 1.f : 0.f);
         if (result.accepted) {
             self->_missedBoardFrames.store(0);
             self->_stableReads.store(result.changed ? 0 : std::min(8, self->_stableReads.load() + 1));
@@ -945,7 +1034,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             return;
         }
         if(!result.accepted) {
-            BOOL haveHints = !self->_lastAnalysis.lines.empty();
+            BOOL haveHints = ![self copyLastAnalysis].lines.empty();
             // The rectangle is still there; only the piece read failed. Keeping the
             // arrows here must not count as a miss, or they disappear while the
             // board is on screen. The next accepted position replaces them.
@@ -1021,7 +1110,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
                 for(size_t i=0;i+1<result.moves.size();++i)prev=prev.applyMove(result.moves[i]);
                 Move last=result.moves.back();
                 Color userColor=white?Color::White:Color::Black;
-                if(prev.sideToMove==userColor&&cfg.blunderSensitivity!=CDBlunderSensitivityOff&&!self->_lastAnalysis.lines.empty()) {
+                if(prev.sideToMove==userColor&&cfg.blunderSensitivity!=CDBlunderSensitivityOff&&![self copyLastAnalysis].lines.empty()) {
                     [self checkPostMoveBlunder:prev playedMove:last];
                 } else {
                     self->_boardBeforeOpp=prev;
@@ -1101,7 +1190,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
         if (self->_analysisSeq.load() != seq) return;
         if (res.lines.empty()) return;
-        self->_lastAnalysis = res;
+        [self storeLastAnalysis:res];
         MoveExplanation finalExp = MoveExplainer::explainMove(boardSnap, res, oppBefore, oppMove);
         dispatch_async(dispatch_get_main_queue(), ^{
             if(self->_analysisSeq.load()!=seq||!self->_hasValidBoard.load())return;
@@ -1153,7 +1242,8 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
 - (void)evaluatePreMoveCandidateFrom:(int)fromSq to:(int)toSq {
     CDConfig *cfg = [CDConfig sharedConfig];
-    if (cfg.blunderSensitivity == CDBlunderSensitivityOff || _lastAnalysis.lines.empty()) return;
+    AnalysisResult saved = [self copyLastAnalysis];
+    if (cfg.blunderSensitivity == CDBlunderSensitivityOff || saved.lines.empty()) return;
 
     ChessBoard b = _currentBoard;
     std::string uci = squareToStr(fromSq) + squareToStr(toSq);
@@ -1164,10 +1254,10 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     }
 
     Move cand = *maybeMv;
-    PVLine bestLine = _lastAnalysis.lines[0];
+    PVLine bestLine = saved.lines[0];
 
     // Fast path: if candidate is already in cached MultiPV top-3, evaluate immediately!
-    for (const auto& l : _lastAnalysis.lines) {
+    for (const auto& l : saved.lines) {
         if (l.bestMove() == cand.toUCI()) {
             BlunderWarning w = MoveExplainer::classifyBlunder(b, cand, bestLine, l, [cfg toBlunderThresholds]);
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -1194,8 +1284,9 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
 - (void)checkPostMoveBlunder:(const ChessBoard &)boardBefore playedMove:(const Move &)played {
     CDConfig *cfg = [CDConfig sharedConfig];
-    if (_lastAnalysis.lines.empty()) return;
-    PVLine bestLine = _lastAnalysis.lines[0];
+    AnalysisResult saved = [self copyLastAnalysis];
+    if (saved.lines.empty()) return;
+    PVLine bestLine = saved.lines[0];
     if (played.toUCI() == bestLine.bestMove()) return;
 
     std::string fen = boardBefore.toFEN();

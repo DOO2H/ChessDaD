@@ -225,26 +225,33 @@ static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
     cfg.threads = (int)MAX(1, MIN(3, self.threads));
     cfg.hashMB  = (int)MAX(16, MIN(64, self.hashMB));
     cfg.multiPV = (int)MAX(1, MIN(3, self.multiPV));
-    if (!cfg.limitStrength) {
-        cfg.skillLevel = (int)MAX(0, MIN(20, self.skillLevel));
+    if (self.preset == CDEnginePresetTrainingElo) {
+        cfg.threads = (int)MAX(1, MIN(2, self.threads));
+        cfg.hashMB  = (int)MAX(16, MIN(64, self.hashMB));
+        cfg.multiPV = (int)MAX(1, MIN(3, self.multiPV));
+    } else {
+        // Full-strength NNUE. MultiPV 1 keeps the whole search on the best move.
+        // The yellow arrow still appears at depth 1 and is replaced as the search deepens.
+        cfg.limitStrength = false;
+        cfg.skillLevel = 20;
+        cfg.threads = 2;
+        cfg.hashMB = 64;
+        cfg.multiPV = 1;
+        cfg.maxDepth = 0;
+        cfg.moveTimeMs = 2500;
     }
-
-    // iPhone 13 Pro Max (A15) thermal-throttling protection
     if (applyThermalCap) {
         NSProcessInfoThermalState thermal = NSProcessInfo.processInfo.thermalState;
         if (thermal == NSProcessInfoThermalStateSerious) {
-            cfg.threads = MIN(cfg.threads, 2);
-            cfg.moveTimeMs = MIN(cfg.moveTimeMs, 1000);
+            cfg.threads = 1;
+            cfg.hashMB = MIN(cfg.hashMB, 32);
+            cfg.moveTimeMs = MIN(cfg.moveTimeMs, 1200);
         } else if (thermal == NSProcessInfoThermalStateCritical) {
             cfg.threads = 1;
-            cfg.moveTimeMs = MIN(cfg.moveTimeMs, 500);
+            cfg.hashMB = MIN(cfg.hashMB, 16);
+            cfg.moveTimeMs = MIN(cfg.moveTimeMs, 600);
         }
     }
-    // Injected into a game: one engine thread and a small hash stay under Jetsam.
-    // The arrow still appears from the early depth update; it does not wait out a long search.
-    cfg.threads = 1;
-    cfg.hashMB = MIN(cfg.hashMB, 32);
-    cfg.moveTimeMs = MIN(MAX(cfg.moveTimeMs, 200), 800);
     return cfg;
 }
 

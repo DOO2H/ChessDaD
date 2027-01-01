@@ -170,6 +170,134 @@ float AdaptiveVision::boardScore(const RGBImage& im,const BoardRect& r) {
     return std::max(0.f,base-0.18f*exterior);
 }
 
+namespace {
+// A 16x16 reading of one rectangle, then a 2-layer convolution.
+// Every sample is inside that rectangle. The paywall and the rest of the screen are never read.
+struct BoardNet {
+    float k1[4][9]{};
+    float b1[4]{};
+    float k2[4][4][9]{};
+    float b2[4]{};
+    float w3[36*8]{};
+    float b3[8]{};
+    float w4[8]{};
+    float b4=0;
+    int seen=0;
+    bool inited=false;
+
+    void init() {
+        if(inited) return;
+        inited=true;
+        const float h[9]={-0.25f,-0.25f,-0.25f, 0,0,0, 0.25f,0.25f,0.25f};
+        const float v[9]={-0.25f,0,0.25f, -0.25f,0,0.25f, -0.25f,0,0.25f};
+        const float c[9]={0,-0.2f,0, -0.2f,0.8f,-0.2f, 0,-0.2f,0};
+        for(int i=0;i<9;++i){ k1[0][i]=h[i]; k1[1][i]=v[i]; k1[2][i]=c[i]; }
+        for(int i=0;i<9;++i) k1[3][i]=((i*17)%7-3)*0.02f;
+        for(int o=0;o<4;++o) for(int n=0;n<4;++n) for(int i=0;i<9;++i)
+            k2[o][n][i]=((o*13+n*5+i*3)%9-4)*0.01f;
+        for(int i=0;i<36*8;++i) w3[i]=((i*19)%11-5)*0.01f;
+        for(int i=0;i<8;++i) w4[i]=0.05f;
+    }
+
+    static void grid(const RGBImage& im,const BoardRect& r,float* out) {
+        float s=r.size/16.f;
+        for(int y=0;y<16;++y) for(int x=0;x<16;++x) {
+            RGB p=px2(im, r.x+(x+0.5f)*s, r.y+(y+0.5f)*s);
+            out[y*16+x]=0.299f*p[0]+0.587f*p[1]+0.114f*p[2];
+        }
+    }
+
+    float forward(const float* in) const {
+        float h1[7*7*4];
+        for(int oy=0;oy<7;++oy) for(int ox=0;ox<7;++ox) {
+            int x0=ox*2, y0=oy*2;
+            for(int f=0;f<4;++f) {
+                float s=b1[f];
+                for(int ky=0;ky<3;++ky) for(int kx=0;kx<3;++kx)
+                    s+=in[(y0+ky)*16+(x0+kx)]*k1[f][ky*3+kx];
+                h1[(oy*7+ox)*4+f]=s>0.f?s:0.f;
+            }
+        }
+        float h2[36];
+        for(int oy=0;oy<3;++oy) for(int ox=0;ox<3;++ox) {
+            int x0=ox*2, y0=oy*2;
+            for(int f=0;f<4;++f) {
+                float s=b2[f];
+                for(int n=0;n<4;++n) for(int ky=0;ky<3;++ky) for(int kx=0;kx<3;++kx)
+                    s+=h1[((y0+ky)*7+(x0+kx))*4+n]*k2[f][n][ky*3+kx];
+                h2[(oy*3+ox)*4+f]=s>0.f?s:0.f;
+            }
+        }
+        float h3[8];
+        for(int j=0;j<8;++j) {
+            float s=b3[j];
+            for(int i=0;i<36;++i) s+=w3[i*8+j]*h2[i];
+            h3[j]=s>0.f?s:0.f;
+        }
+        float z=b4;
+        for(int j=0;j<8;++j) z+=w4[j]*h3[j];
+        if(z>8.f) return 1.f;
+        if(z<-8.f) return 0.f;
+        return 1.f/(1.f+std::exp(-z));
+    }
+
+    float score(const RGBImage& im,const BoardRect& r) {
+        init();
+        float g[256];
+        grid(im,r,g);
+        return forward(g);
+    }
+
+    void learn(const RGBImage& im,const BoardRect& r,float target) {
+        init();
+        float in[256];
+        grid(im,r,in);
+        float h1[7*7*4];
+        for(int oy=0;oy<7;++oy) for(int ox=0;ox<7;++ox) {
+            int x0=ox*2, y0=oy*2;
+            for(int f=0;f<4;++f) {
+                float s=b1[f];
+                for(int ky=0;ky<3;++ky) for(int kx=0;kx<3;++kx)
+                    s+=in[(y0+ky)*16+(x0+kx)]*k1[f][ky*3+kx];
+                h1[(oy*7+ox)*4+f]=s>0.f?s:0.f;
+            }
+        }
+        float h2[36];
+        for(int oy=0;oy<3;++oy) for(int ox=0;ox<3;++ox) {
+            int x0=ox*2, y0=oy*2;
+            for(int f=0;f<4;++f) {
+                float s=b2[f];
+                for(int n=0;n<4;++n) for(int ky=0;ky<3;++ky) for(int kx=0;kx<3;++kx)
+                    s+=h1[((y0+ky)*7+(x0+kx))*4+n]*k2[f][n][ky*3+kx];
+                h2[(oy*3+ox)*4+f]=s>0.f?s:0.f;
+            }
+        }
+        float h3[8];
+        for(int j=0;j<8;++j) {
+            float s=b3[j];
+            for(int i=0;i<36;++i) s+=w3[i*8+j]*h2[i];
+            h3[j]=s>0.f?s:0.f;
+        }
+        float z=b4;
+        for(int j=0;j<8;++j) z+=w4[j]*h3[j];
+        float p=z>8.f?1.f:z<-8.f?0.f:1.f/(1.f+std::exp(-z));
+        float g=2.f*(p-target)*std::max(0.02f, p*(1.f-p));
+        const float lr=0.05f;
+        for(int j=0;j<8;++j) w4[j]=std::clamp(w4[j]-lr*g*h3[j], -1.5f, 1.5f);
+        b4=std::clamp(b4-lr*g, -1.5f, 1.5f);
+        if((seen&7)==0) {
+            for(int j=0;j<8;++j) if(h3[j]>0.f) {
+                float gj=g*w4[j];
+                b3[j]=std::clamp(b3[j]-lr*gj, -1.5f, 1.5f);
+                for(int i=0;i<36;++i) w3[i*8+j]=std::clamp(w3[i*8+j]-lr*gj*h2[i], -1.5f, 1.5f);
+            }
+        }
+        if(target>0.5f) ++seen;
+    }
+};
+BoardNet gBoardNet;
+}
+
 BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
     BoardRect result;
     if(!im.valid()||im.width<64||im.height<64||im.channels<3) return result;
@@ -178,10 +306,19 @@ BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
     // The board does not move between frames. One score of the previous rectangle
     // replaces the full multi-scale search for as long as that rectangle is still a board.
     if(hint.valid() && hint.x>=0 && hint.y>=0 && hint.x+hint.size<=W && hint.y+hint.size<=H) {
-        // A hint that still scores well can be a grid shifted one square inward.
-        // If the colour continues past the border, do not lock it; search again.
-        if(boardScore(im, hint) >= 0.58f && outsideContinuation(im, hint) < 0.45f
-           && twoColorFit(im, hint) >= 0.70f) return hint;
+        // Locked board: classify that rectangle and stop. A paywall used to fall
+        // through into a full-screen search, which is what read the ad.
+        float q=boardScore(im, hint);
+        float col=twoColorFit(im, hint);
+        float cont=outsideContinuation(im, hint);
+        bool geo=q>=0.58f && cont<0.45f && col>=0.70f;
+        float p=gBoardNet.score(im, hint);
+        if(geo && (gBoardNet.seen<8 || p>=0.35f)) {
+            if(gBoardNet.seen<24 || p<0.85f) gBoardNet.learn(im, hint, 1.f);
+            return hint;
+        }
+        if(q<0.30f && col<0.40f) gBoardNet.learn(im, hint, 0.f);
+        return result;
     }
     float scale=std::max(1.f,std::min(W,H)/160.f);
     int w=std::max(1,(int)std::floor(W/scale)),h=std::max(1,(int)std::floor(H/scale));

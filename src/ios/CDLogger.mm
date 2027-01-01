@@ -71,26 +71,18 @@ static void CDWriteIntAsyncSafe(int fd, int v) {
 }
 
 static void CDSignalCrashHandler(int sig) {
+    // Only async-signal-safe calls. backtrace() takes the malloc lock and
+    // deadlocks the process when the crash is inside the allocator.
     int fd = open(gCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
-    if (fd < 0) {
-        fd = open("/tmp/chessdad-dylib.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
-    }
+    if (fd < 0) fd = open("/tmp/chessdad-dylib.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd >= 0) {
         CDWriteAllAsyncSafe(fd, "[CRASH] signal=");
         CDWriteIntAsyncSafe(fd, sig);
         CDWriteAllAsyncSafe(fd, " last_breadcrumb=");
         CDWriteAllAsyncSafe(fd, gLastBreadcrumb);
-        CDWriteAllAsyncSafe(fd, "\n--- Backtrace ---\n");
-        void *frames[48];
-        int n = backtrace(frames, 48);
-        if (n > 0) {
-            backtrace_symbols_fd(frames, n, fd);
-        }
-        CDWriteAllAsyncSafe(fd, "--- End Crash ---\n");
-        fsync(fd);
+        CDWriteAllAsyncSafe(fd, "\n");
         close(fd);
     }
-    // SA_RESETHAND restored default handler; re-raise so OS generates normal crash report
     raise(sig);
 }
 

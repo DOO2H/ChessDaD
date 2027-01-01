@@ -240,6 +240,11 @@ static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
             cfg.moveTimeMs = MIN(cfg.moveTimeMs, 500);
         }
     }
+    // Injected into a game: one engine thread and a small hash stay under Jetsam.
+    // The arrow still appears from the early depth update; it does not wait out a long search.
+    cfg.threads = 1;
+    cfg.hashMB = MIN(cfg.hashMB, 32);
+    cfg.moveTimeMs = MIN(MAX(cfg.moveTimeMs, 200), 800);
     return cfg;
 }
 

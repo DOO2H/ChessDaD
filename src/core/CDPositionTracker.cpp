@@ -10,6 +10,71 @@ bool sameRect(const BoardRect& a,const BoardRect& b) {
     if (!a.valid() || !b.valid()) return false;
     return std::abs(a.x - b.x) <= 4 && std::abs(a.y - b.y) <= 4 && std::abs(a.size - b.size) <= 4;
 }
+// Weber contrast: how far the piece interior is from the square's own corners.
+// A highlight shifts both by about the same amount, so the ratio barely moves.
+// A piece arriving or leaving changes it a lot, on a light or a dark theme.
+void squareSignature(const RGBImage& im,const BoardRect& r,
+                     std::array<uint8_t,64>& mean,std::array<uint8_t,64>& contrast) {
+    float sq=r.size/8.f;
+    static constexpr float kIn[4][2]={{0.42f,0.42f},{0.58f,0.42f},{0.42f,0.58f},{0.58f,0.58f}};
+    static constexpr float kBg[4][2]={{0.22f,0.22f},{0.78f,0.22f},{0.22f,0.78f},{0.78f,0.78f}};
+    auto lumaAt=[&](int col,int row,float fx,float fy)->int {
+        int ix=std::clamp((int)(r.x+(col+fx)*sq),0,im.width-1);
+        int iy=std::clamp((int)(r.y+(row+fy)*sq),0,im.height-1);
+        size_t i=((size_t)iy*im.width+ix)*im.channels;
+        return (im.data[i]+im.data[i+1]+im.data[i+2])/3;
+    };
+    for(int row=0;row<8;++row) for(int col=0;col<8;++col) {
+        int bg=0;
+        for(auto& p:kBg) bg+=lumaAt(col,row,p[0],p[1]);
+        bg/=4;
+        int inn[4];
+        for(int k=0;k<4;++k) inn[k]=lumaAt(col,row,kIn[k][0],kIn[k][1]);
+        int interior=(inn[0]+inn[1]+inn[2]+inn[3])/4;
+        int weber=std::abs(interior-bg)*64/(bg+12);
+        int o=row*8+col;
+        mean[o]=(uint8_t)interior;
+        contrast[o]=(uint8_t)std::min(weber,255);
+    }
+}
+int changedSquares(const std::array<uint8_t,64>& meanA,const std::array<uint8_t,64>& conA,
+                   const std::array<uint8_t,64>& meanB,const std::array<uint8_t,64>& conB) {
+    int n=0;
+    for(int i=0;i<64;++i) {
+        int dMean=std::abs((int)meanA[i]-(int)meanB[i]);
+        int dContrast=std::abs((int)conA[i]-(int)conB[i]);
+        if(dContrast>=24 || (dContrast>=12 && dMean>=30)) ++n;
+    }
+    return n;
+}
+int samePieces(const std::array<Piece,64>& a,const std::array<Piece,64>& b) {
+    int n=0;
+    for(int i=0;i<64;++i) if(a[i]==b[i]) ++n;
+    return n;
+}
+// A highlight flips one or two labels. If the confident squares still match the
+// previous position, restore those labels, or snap onto the one legal move.
+void repairReading(const ChessBoard& prev, RecognitionOutput& rec) {
+    if(!rec.ok || rec.avgConfidence<0.56f) return;
+    int same=samePieces(prev.squares, rec.squares);
+    if(same==64 || same<56) return;
+    auto d=prev.inferMovesFromObservedGrid(rec.squares, 60);
+    if(!d.moves.empty() && !d.ambiguous && d.matchedSquares>=61) {
+        ChessBoard b=prev;
+        for(const auto& m:d.moves) b=b.applyMove(m);
+        if(AdaptiveVision::plausible(b.squares)) rec.squares=b.squares;
+        return;
+    }
+    bool confidentDiff=false;
+    int conf=0;
+    for(int i=0;i<64;++i) {
+        bool low=rec.squareScores[i]<0.58f || rec.squareMargins[i]<0.02f;
+        if(low) continue;
+        ++conf;
+        if(rec.squares[i]!=prev.squares[i]) confidentDiff=true;
+    }
+    if(!confidentDiff && conf>=48) rec.squares=prev.squares;
+}
 uint8_t possibleCastling(const std::array<Piece,64>& s) {
     uint8_t c=CR_None;
     if(s[4]==Piece::WK) {
@@ -122,6 +187,13 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
     out.previous=board;
     auto refuse=[&](const char* why) {
         displayed_=false;
+        // A wrong rectangle used to stay locked, so later frames never searched again
+        // and the arrows stayed on the old move.
+        if (++badReads_ >= 4) {
+            lastRect = BoardRect();
+            haveSig_ = false;
+            badReads_ = 0;
+        }
         out.accepted=false;
         out.reason=why;
         out.whiteAtBottom=calibration.whiteAtBottom;
@@ -144,6 +216,43 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
     } else {
         lastRect = rect;
     }
+    if(geometryChanged) haveSig_=false;
+
+    std::array<uint8_t,64> nowMean{}, nowContrast{};
+    squareSignature(im,rect,nowMean,nowContrast);
+    if(!force && tracked_ && displayed_ && haveSig_ && !geometryChanged) {
+        int moved=changedSquares(sigMean_,sigContrast_,nowMean,nowContrast);
+        int sinceFrame=haveFrame_ ? changedSquares(frameMean_,frameContrast_,nowMean,nowContrast) : 0;
+        frameMean_=nowMean;
+        frameContrast_=nowContrast;
+        haveFrame_=true;
+        // A highlight touches one square. A promotion changes one square too, so
+        // that case still has to be read. Only an unchanged board can skip recognition.
+        bool stable = moved==0;
+        bool animating = moved>=2 && sinceFrame>2;
+        if(animating) {
+            // Not a settled position. Keep the arrows and keep polling quickly.
+            out.accepted=false;
+            out.changed=false;
+            out.rect=rect;
+            out.reason="piece moving";
+            out.whiteAtBottom=calibration.whiteAtBottom;
+            return out;
+        }
+        if(stable) {
+            badReads_=0;
+            out.accepted=true;
+            out.changed=false;
+            out.rect=rect;
+            out.whiteAtBottom=calibration.whiteAtBottom;
+            out.source="no piece motion";
+            return out;
+        }
+    } else {
+        frameMean_=nowMean;
+        frameContrast_=nowContrast;
+        haveFrame_=true;
+    }
 
     bool oldOrientation=calibration.whiteAtBottom;
     RecognitionOutput rec;
@@ -161,7 +270,11 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
         }
     }
 
+    if(tracked_ && rec.ok) repairReading(board, rec);
     bool visual=AdaptiveVision::reliable(rec);
+    if(!visual && tracked_ && rec.ok && rec.avgConfidence>=0.60f && AdaptiveVision::plausible(rec.squares)
+       && samePieces(board.squares, rec.squares)>=62)
+        visual=true;
     bool start=false,white=calibration.whiteAtBottom;
     const auto initial=ChessBoard::startPosition().squares;
     if(visual) {
@@ -253,20 +366,9 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
         } else if(arraySquares) {
             selected=resolve(im,*arraySquares,in,out);
             out.source="application board array";
-        } else if(tracked_ && lastRect.valid() && rect.valid() &&
-                  std::abs(rect.x - lastRect.x) <= std::max(12, lastRect.size / 10) &&
-                  std::abs(rect.y - lastRect.y) <= std::max(12, lastRect.size / 10) &&
-                  std::abs(rect.size - lastRect.size) <= std::max(12, lastRect.size / 10)) {
-            // Piece templates miss during drags, highlights, and theme shifts. Keep the
-            // locked position and its arrows instead of reporting "no board".
-            out.rect = lastRect;
-            out.accepted = true;
-            out.changed = false;
-            out.whiteAtBottom = calibration.whiteAtBottom;
-            out.source = "held";
-            displayed_ = true;
-            return out;
         } else {
+            // Do not lock the previous position. A failed read used to return
+            // accepted/unchanged, so the arrows stayed on the old move forever.
             return refuse("low-confidence board reading");
         }
     }
@@ -290,6 +392,9 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
     board=*selected;
     tracked_=true;
     displayed_=true;
+    badReads_=0;
+    squareSignature(im,rect,sigMean_,sigContrast_);
+    haveSig_=true;
     out.accepted=true;
     out.changed=changed;
     out.orientationChanged=oldOrientation!=calibration.whiteAtBottom;

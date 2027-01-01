@@ -195,7 +195,10 @@ using namespace chessdad;
         auto strokeKnightPath = ^(UIColor *col, CGFloat width, BOOL withGlow) {
             CGContextSaveGState(ctx);
             if (withGlow) {
-                CGContextSetShadowWithColor(ctx, CGSizeZero, 9.0, strokeCol.CGColor);
+                // The blur used to run on the whole window at 3x. Clip it to the arrow.
+                CGRect box = CGRectInset(CGRectUnion(fromRect, toRect), -sqSize, -sqSize);
+                CGContextClipToRect(ctx, box);
+                CGContextSetShadowWithColor(ctx, CGSizeZero, 4.0, strokeCol.CGColor);
             }
             CGContextSetStrokeColorWithColor(ctx, col.CGColor);
             CGContextSetLineWidth(ctx, width);
@@ -241,7 +244,10 @@ using namespace chessdad;
         auto strokeStraight = ^(UIColor *col, CGFloat width, BOOL withGlow) {
             CGContextSaveGState(ctx);
             if (withGlow) {
-                CGContextSetShadowWithColor(ctx, CGSizeZero, 9.0, strokeCol.CGColor);
+                // The blur used to run on the whole window at 3x. Clip it to the arrow.
+                CGRect box = CGRectInset(CGRectUnion(fromRect, toRect), -sqSize, -sqSize);
+                CGContextClipToRect(ctx, box);
+                CGContextSetShadowWithColor(ctx, CGSizeZero, 4.0, strokeCol.CGColor);
             }
             CGContextSetStrokeColorWithColor(ctx, col.CGColor);
             CGContextSetLineWidth(ctx, width);

@@ -62,8 +62,11 @@ inline std::vector<Strategy> ladderOrder(bool visionOnlyHost) {
 }
 
 // Next strategy after current that does not use crashedStage (empty stage = any failure).
-// Clamps at Strategy::ManualTap (no automatic capture timer) instead of permanently disabling.
+// A crash in vision, overlay, or the engine is shared by every strategy. Demoting on it
+// only reaches screen-only-manual, which stops the timer and freezes the arrows.
+// Clamps at Strategy::ManualTap instead of permanently disabling.
 inline Strategy nextStrategy(Strategy current, const std::string& crashedStage, bool visionOnlyHost) {
+    if (!crashedStage.empty() && !stageIsCaptureSpecific(crashedStage)) return current;
     auto order = ladderOrder(visionOnlyHost);
     bool seen = false;
     for (Strategy s : order) {

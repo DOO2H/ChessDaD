@@ -26,6 +26,9 @@
 #include <sys/stat.h>
 #include <cmath>
 #include <exception>
+#ifdef __APPLE__
+#include <os/proc.h>
+#endif
 
 using namespace chessdad;
 
@@ -62,6 +65,7 @@ using namespace chessdad;
     std::atomic<int>                  _strategy;
     std::atomic<bool>                 _webCapturePending;
     std::atomic<int>                  _missedBoardFrames;
+    std::atomic<int>                  _stableReads;
     RGBImage                          _lastOCRImage;
     MoveList                          _cachedOCR;
     NSTimeInterval                    _lastOCRTime;
@@ -458,12 +462,10 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     }
     [self.pollTimer invalidate];
     if (!_userActivatedCapture.load()) return;
-    if ((chessdad::Strategy)_strategy.load() == chessdad::Strategy::ManualTap) {
-        CDLog(@"HEAL", @"screen-only-manual: heartbeat timer not started; capture happens only on floating-button tap");
-        return;
-    }
-    // Light 600ms poll once user activates capture via the floating button
-    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.60
+    // Manual mode used to stop the timer. The arrows then stayed on the last
+    // move until the next tap. Blank frames keep the last hints, so polling is safe.
+    NSTimeInterval interval = 0.30;
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:interval
                                                       target:self
                                                     selector:@selector(performCaptureCycle)
                                                     userInfo:nil
@@ -506,6 +508,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 }
 
 - (void)scheduleDebouncedCapture:(NSTimeInterval)delay {
+    _urgentCapture.store(true);
     if (self.capturePending) return;
     self.capturePending = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -660,12 +663,25 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     }
     if (!self.started || !_userActivatedCapture.load() || _safeMode.load()) return;
     BOOL urgent = _urgentCapture.exchange(false);
-    if (_visionBusy.load()) {
-        if (urgent) [self restoreVisibleHints];
-        return;
-    }
     NSTimeInterval now = CACurrentMediaTime();
-    if (!urgent && _lastCaptureTime > 0 && (now - _lastCaptureTime) < 0.45) return;
+    // If a capture never clears its flag, every later frame is skipped and the hints freeze.
+    static NSTimeInterval busySince = 0;
+    if (_visionBusy.load()) {
+        if (busySince == 0) busySince = now;
+        if (now - busySince > 2.0) {
+            _visionBusy.store(false);
+            _webCapturePending.store(false);
+            busySince = 0;
+        } else {
+            if (urgent) [self restoreVisibleHints];
+            return;
+        }
+    } else {
+        busySince = 0;
+    }
+    int stable = _stableReads.load();
+    NSTimeInterval minGap = (stable >= 2) ? 0.35 : 0.18;
+    if (!urgent && _lastCaptureTime > 0 && (now - _lastCaptureTime) < minGap) return;
     _lastCaptureTime = now;
 
     CDLogBreadcrumb(@"capture.timer.fire");
@@ -679,6 +695,13 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         [self suspendAnalysis];
         return;
     }
+#ifdef __APPLE__
+    size_t avail = os_proc_available_memory();
+    if (avail > 0 && avail < (64ull * 1024ull * 1024ull)) {
+        if (urgent) [self restoreVisibleHints];
+        return;
+    }
+#endif
     CDLogBreadcrumb(@"capture.host.window");
     UIWindow *host = [CDBoardCapture findHostGameWindow];
     if (!host) {
@@ -703,10 +726,15 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         _strategy.store((int)strategy);
     }
     BOOL useReflection = (strategy == chessdad::Strategy::NativeReflection) && !visionOnly;
-    // Vision-only hosts (React/Flutter/WebKit boards) must try WKWebView before drawViewHierarchy.
-    BOOL useWeb = (strategy == chessdad::Strategy::WebViewSnapshot) || visionOnly;
-    if (strategy == chessdad::Strategy::ManualTap)
-        useWeb = [CDAppProfile windowSnapshotCrashedForBundleID:guardBid] || visionOnly;
+    // A React Native host is not a web board. Trying WKWebView on every frame walks
+    // the view tree on the main thread and stalls the app. Only snapshot a web view
+    // when one actually exists, or when that strategy was selected on purpose.
+    BOOL useWeb = (strategy == chessdad::Strategy::WebViewSnapshot);
+    BOOL browser = [CDScopeGuard isBrowserHost];
+    if (browser) useWeb = YES;
+    if (visionOnly && [CDWebCapture trackedCount] > 0) useWeb = YES;
+    if (strategy == chessdad::Strategy::ManualTap &&
+        [CDAppProfile windowSnapshotCrashedForBundleID:guardBid]) useWeb = YES;
 
     CGRect viewBoardFrame = CGRectZero;
     if (useReflection) {
@@ -729,7 +757,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             _webCapturePending.store(false);
             CDLogBreadcrumb(@"capture.snapshot.web.skip");
             CDLog(@"SKIP", @"WKWebView snapshot not started (%@) — trying silent window fallback", why ?: @"unknown");
-            if (![CDAppProfile windowSnapshotCrashedForBundleID:guardBid]) {
+            if (![CDAppProfile windowSnapshotCrashedForBundleID:guardBid] && !browser) {
                 [CDLogger markStageInProgress:@"capture.snapshot" bundleID:guardBid];
                 RGBImage fallbackSnap = [CDBoardCapture captureWindowRGB:host];
                 if (fallbackSnap.valid() && !CDImageIsBlank(fallbackSnap)) {
@@ -901,7 +929,10 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         CDLogBreadcrumb(result.accepted ? @"capture.vision.detect.board" : @"capture.vision.detect.none");
         if (result.accepted) {
             self->_missedBoardFrames.store(0);
+            self->_stableReads.store(result.changed ? 0 : std::min(8, self->_stableReads.load() + 1));
             [CDAppProfile noteSuccessForBundleID:guardBid];
+        } else {
+            self->_stableReads.store(0);
         }
 
         if(result.recalibrated)[self saveCalibration];
@@ -914,8 +945,17 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             return;
         }
         if(!result.accepted) {
-            int missed = self->_missedBoardFrames.fetch_add(1) + 1;
             BOOL haveHints = !self->_lastAnalysis.lines.empty();
+            // The rectangle is still there; only the piece read failed. Keeping the
+            // arrows here must not count as a miss, or they disappear while the
+            // board is on screen. The next accepted position replaces them.
+            if (result.rect.valid() && haveHints) {
+                dispatch_async(dispatch_get_main_queue(), ^{ [self restoreVisibleHints]; });
+                self->_visionBusy.store(false);
+                if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
+                return;
+            }
+            int missed = self->_missedBoardFrames.fetch_add(1) + 1;
             // Keep arrows through drags and blank frames. Only drop them after a long absence.
             int limit = haveHints ? 90 : 8;
             if (haveHints && missed < limit) {
@@ -923,7 +963,6 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             } else if (force || missed >= limit) {
                 ++self->_analysisSeq;
                 self->_hasValidBoard.store(false);
-                if(self->_engineReady.load())self->_engine->stop();
                 uint64_t seq=self->_analysisSeq.load();
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if(self->_analysisSeq.load()==seq)[self.overlay clearBoardOverlay];
@@ -943,20 +982,26 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         BoardRect rect=result.rect;
         BOOL white=result.whiteAtBottom;
         self->_pendingStages.fetch_add(1);
+        // Marker must not stay on capture.vision.detect: that label made auto-heal
+        // drop the app into screen-only-manual after a crash in this section.
+        [CDLogger markStageInProgress:@"capture.result.dispatch" bundleID:guardBid];
         CDLogBreadcrumb(@"capture.result.dispatch");
+        int rectX = rect.x, rectY = rect.y, rectSize = rect.size;
         dispatch_async(dispatch_get_main_queue(), ^{
             [CDLogger markStageInProgress:@"capture.overlay.draw" bundleID:guardBid];
             CDLogBreadcrumb(@"capture.overlay.draw.begin");
-            self->_lastBoardRect = rect;
-            self.overlay.boardFrame=CGRectMake(rect.x,rect.y,rect.size,rect.size);
-            CDConfig *live=[CDConfig sharedConfig];
-            if(live.whiteAtBottom!=white) {
-                live.whiteAtBottom=white;
-                [self.overlay applyConfig:live];
-            }
-            if(force) {
-                BOOL ar=live.language==0;
-                [self.overlay showStatusToast:ar?@"تمت المعايرة بنجاح ✓":@"Calibration saved ✓"];
+            if (self.overlay && rectSize >= 64) {
+                self->_lastBoardRect = rect;
+                self.overlay.boardFrame=CGRectMake(rectX,rectY,rectSize,rectSize);
+                CDConfig *live=[CDConfig sharedConfig];
+                if(live.whiteAtBottom!=white) {
+                    live.whiteAtBottom=white;
+                    [self.overlay applyConfig:live];
+                }
+                if(force) {
+                    BOOL ar=live.language==0;
+                    [self.overlay showStatusToast:ar?@"تمت المعايرة بنجاح ✓":@"Calibration saved ✓"];
+                }
             }
             CDLogBreadcrumb(@"capture.overlay.draw.end");
             if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
@@ -965,26 +1010,29 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         if(result.newGame) {
             self->_boardBeforeOpp.reset();
             self->_lastOppMove.reset();
-            if(self->_engineReady.load()) {
-                self->_engine->stop();
-                [self.engineQueue async:^{ if(self->_engine)self->_engine->newGame(); }];
-            }
+            // newGame() stops the search itself. Calling stop() here races the engine thread.
+            [self.engineQueue async:^{ if(self->_engine && self->_engineReady.load()) self->_engine->newGame(); }];
             dispatch_async(dispatch_get_main_queue(), ^{[self.overlay hideBlunderWarning];});
         } else if(!result.moves.empty()) {
-            ChessBoard prev=result.previous;
-            for(size_t i=0;i+1<result.moves.size();++i)prev=prev.applyMove(result.moves[i]);
-            Move last=result.moves.back();
-            Color userColor=white?Color::White:Color::Black;
-            if(prev.sideToMove==userColor&&cfg.blunderSensitivity!=CDBlunderSensitivityOff&&!self->_lastAnalysis.lines.empty()) {
-                [self checkPostMoveBlunder:prev playedMove:last];
-            } else {
-                self->_boardBeforeOpp=prev;
-                self->_lastOppMove=last;
-                dispatch_async(dispatch_get_main_queue(), ^{[self.overlay hideBlunderWarning];});
+            bool movesOk = true;
+            for (const auto& mv : result.moves) if (!mv.isValid()) movesOk = false;
+            if (movesOk) {
+                ChessBoard prev=result.previous;
+                for(size_t i=0;i+1<result.moves.size();++i)prev=prev.applyMove(result.moves[i]);
+                Move last=result.moves.back();
+                Color userColor=white?Color::White:Color::Black;
+                if(prev.sideToMove==userColor&&cfg.blunderSensitivity!=CDBlunderSensitivityOff&&!self->_lastAnalysis.lines.empty()) {
+                    [self checkPostMoveBlunder:prev playedMove:last];
+                } else {
+                    self->_boardBeforeOpp=prev;
+                    self->_lastOppMove=last;
+                    dispatch_async(dispatch_get_main_queue(), ^{[self.overlay hideBlunderWarning];});
+                }
             }
         }
         bool refresh=self->_refreshDisplay.exchange(false);
         if(result.changed||force||refresh)[self triggerAnalysisForCurrentBoard];
+        CDLogBreadcrumb(@"capture.result.dispatch.done");
         self->_visionBusy.store(false);
         if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
     }];
@@ -1016,7 +1064,6 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     ChessBoard boardSnap = _currentBoard;
     if (![self shouldShowHintsForBoard:boardSnap config:cfg]) {
         uint64_t seq = ++_analysisSeq;
-        if (_engineReady.load() && _engine) _engine->stop();
         BOOL whiteTurn = (boardSnap.sideToMove == Color::White);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self->_analysisSeq.load() != seq || !self->_hasValidBoard.load()) return;
@@ -1038,7 +1085,9 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     auto oppMove   = _lastOppMove;
     EngineConfig eCfg = [cfg toEngineConfigApplyingThermalCap:YES];
 
-    _engine->stop();
+    // Interrupt only a search that is already inside go(). stop() ignores the
+    // engine while callbacks are being installed, which is what SIGSEGV'd here.
+    if (self->_engine) self->_engine->stop();
     [self.engineQueue async:^{
         if (self->_analysisSeq.load() != seq) return;
         AnalysisResult res = self->_engine->analyzePosition(fen, eCfg, ^(const AnalysisResult& prog) {
@@ -1051,6 +1100,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         });
 
         if (self->_analysisSeq.load() != seq) return;
+        if (res.lines.empty()) return;
         self->_lastAnalysis = res;
         MoveExplanation finalExp = MoveExplainer::explainMove(boardSnap, res, oppBefore, oppMove);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1221,7 +1271,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     if (!image) {
         CDLogBreadcrumb(@"capture.snapshot.web.empty");
         CDLog(@"SKIP", @"WKWebView snapshot failed (%@) — checking silent window fallback", reason ?: @"unknown");
-        if (![CDAppProfile windowSnapshotCrashedForBundleID:guardBid]) {
+        if (![CDAppProfile windowSnapshotCrashedForBundleID:guardBid] && ![CDScopeGuard forbidsWindowDrawing]) {
             UIWindow *host = [CDBoardCapture findHostGameWindow];
             if (host) {
                 RGBImage fallbackSnap = [CDBoardCapture captureWindowRGB:host];

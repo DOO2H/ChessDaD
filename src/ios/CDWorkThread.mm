@@ -25,8 +25,14 @@ static void *CDWorkThreadMain(void *ctx) {
         self_->_queue.pop_front();
         pthread_mutex_unlock(&self_->_mutex);
         @autoreleasepool {
-            @try { block(); } @catch (NSException *e) {
-                CDLog(@"ERROR", @"worker %@ exception: %@", self_->_name, e);
+            try {
+                @try { block(); }
+                @catch (NSException *e) {
+                    CDLog(@"ERROR", @"worker %@ exception: %@", self_->_name, e);
+                }
+            } catch (...) {
+                // A C++ exception leaving the block calls std::terminate and kills the app.
+                CDLog(@"ERROR", @"worker %@ C++ exception", self_->_name);
             }
         }
         block = nil;

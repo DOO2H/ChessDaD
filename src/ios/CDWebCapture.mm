@@ -3,6 +3,8 @@
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include <os/proc.h>
+#include <atomic>
+#include <memory>
 
 static NSHashTable<UIView *> *CDTrackedWebViews(void) {
     static NSHashTable<UIView *> *t;
@@ -111,8 +113,12 @@ static NSTimeInterval gLastSnapshotStart = 0;
     CGRect frame = CGRectZero, screen = CGRectZero;
     UIView *view = [self visibleWebViewWithFrame:&frame screenBounds:&screen];
     if (!view) {
-        [self harvestHostWebViews];
-        view = [self visibleWebViewWithFrame:&frame screenBounds:&screen];
+        static NSTimeInterval lastHarvest = 0;
+        if (now - lastHarvest > 1.0) {
+            lastHarvest = now;
+            [self harvestHostWebViews];
+            view = [self visibleWebViewWithFrame:&frame screenBounds:&screen];
+        }
     }
     if (!view) {
         if (reason) *reason = [NSString stringWithFormat:@"no webview (tracked=%lu)", (unsigned long)[self trackedCount]];
@@ -127,30 +133,33 @@ static NSTimeInterval gLastSnapshotStart = 0;
     gSnapshotInFlight = YES;
     gLastSnapshotStart = now;
     CGRect f = frame, s = screen;
+    auto gate = std::make_shared<std::atomic<int>>(0);
+    void (^deliver)(UIImage *, NSString *) = ^(UIImage *image, NSString *why) {
+        if (gate->exchange(1) != 0) return;
+        void (^finish)(void) = ^{
+            gSnapshotInFlight = NO;
+            if (completion) completion(why ? nil : image, f, s, why);
+        };
+        if ([NSThread isMainThread]) finish();
+        else dispatch_async(dispatch_get_main_queue(), finish);
+    };
     @try {
         [wv takeSnapshotWithConfiguration:nil completionHandler:^(UIImage *image, NSError *error) {
-            void (^deliver)(void) = ^{
-                gSnapshotInFlight = NO;
-                NSString *why = nil;
-                if (!image || !image.CGImage) {
-                    why = error ? [NSString stringWithFormat:@"snapshot nil (%@)", error.localizedDescription ?: @"error"] : @"snapshot nil";
-                }
-                if (completion) completion(why ? nil : image, f, s, why);
-            };
-            if ([NSThread isMainThread]) deliver();
-            else dispatch_async(dispatch_get_main_queue(), deliver);
+            NSString *why = nil;
+            if (!image || !image.CGImage) {
+                why = error ? [NSString stringWithFormat:@"snapshot nil (%@)", error.localizedDescription ?: @"error"] : @"snapshot nil";
+            }
+            deliver(image, why);
         }];
     } @catch (NSException *e) {
         gSnapshotInFlight = NO;
         if (reason) *reason = [NSString stringWithFormat:@"takeSnapshot exception: %@", e.reason ?: @"?"];
         return NO;
     }
-    // Watchdog: if WebKit never calls back, release the in-flight slot.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (gSnapshotInFlight && CACurrentMediaTime() - gLastSnapshotStart >= 4.9) {
-            gSnapshotInFlight = NO;
-            if (completion) completion(nil, f, s, @"snapshot timeout");
-        }
+    // Watchdog: if WebKit never calls back, release the in-flight slot once.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (CACurrentMediaTime() - gLastSnapshotStart >= 1.9)
+            deliver(nil, @"snapshot timeout");
     });
     return YES;
 }

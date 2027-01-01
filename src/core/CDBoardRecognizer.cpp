@@ -15,9 +15,12 @@ inline bool isLightSquare(int file, int rank) {
 }
 
 inline void samplePixel(const RGBImage& img, float fx, float fy, float& r, float& g, float& b) {
+    r = g = b = 0.f;
+    if (!img.valid() || img.width < 1 || img.height < 1) return;
     int x = std::clamp(static_cast<int>(fx), 0, img.width - 1);
     int y = std::clamp(static_cast<int>(fy), 0, img.height - 1);
-    size_t idx = (static_cast<size_t>(y) * img.width + x) * img.channels;
+    size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(img.width) + static_cast<size_t>(x)) * static_cast<size_t>(img.channels);
+    if (idx + 2 >= img.data.size()) return;
     r = img.data[idx + 0] / 255.0f;
     g = img.data[idx + 1] / 255.0f;
     b = img.data[idx + 2] / 255.0f;
@@ -141,6 +144,12 @@ float patchColourDistance(const PatchRGB& a,const PatchRGB& b) {
 // translucent move/check highlight. An unrelated flat overlay is not an empty square.
 bool plausibleEmptyColour(const SquarePatch& obs,const SquarePatch& expected) {
     PatchRGB o=patchCornerColour(obs), e=patchCornerColour(expected);
+    float lo=luma(o[0],o[1],o[2]), le=luma(e[0],e[1],e[2]);
+    float chroma=0.f;
+    for(int c=0;c<3;++c) chroma+=std::fabs((o[c]-lo)-(e[c]-le));
+    chroma/=3.f;
+    // Same hue, only brighter or darker: a shadow or a theme shift, not a different square.
+    if(chroma<=0.055f && std::fabs(lo-le)<=0.22f) return true;
     if(patchColourDistance(o,e)<=.10f)return true;
     const PatchRGB highlights[]={
         {1.f,1.f,.20f},{.90f,.82f,.27f},{1.f,.80f,.10f},
@@ -178,6 +187,38 @@ PatchRGB patchBorderColour(const SquarePatch& p) {
     return out;
 }
 
+// Colour of the stone itself, with the square colour removed.
+// A highlight changes the square; the piece's chroma and lightness stay.
+float pieceInkSim(const SquarePatch& a, const SquarePatch& b) {
+    auto ink=[&](const SquarePatch& p)->PatchRGB {
+        PatchRGB bg=patchBorderColour(p);
+        float lb=luma(bg[0],bg[1],bg[2]);
+        std::vector<float> ch[3];
+        for(int i=0;i<3;++i) ch[i].reserve(64);
+        constexpr int D=SquarePatch::kDim;
+        for(int y=2;y<D-2;++y) for(int x=2;x<D-2;++x) {
+            int i=(y*D+x)*3;
+            PatchRGB q{p.rgb[i],p.rgb[i+1],p.rgb[i+2]};
+            float lq=luma(q[0],q[1],q[2]);
+            if(patchColourDistance(q,bg)<=0.10f && std::fabs(lq-lb)<=0.12f) continue;
+            for(int c=0;c<3;++c) ch[c].push_back(q[c]);
+        }
+        PatchRGB o=bg;
+        if(ch[0].size()<8) return o;
+        for(int c=0;c<3;++c) {
+            std::nth_element(ch[c].begin(), ch[c].begin()+ch[c].size()/2, ch[c].end());
+            o[c]=ch[c][ch[c].size()/2];
+        }
+        return o;
+    };
+    PatchRGB A=ink(a), B=ink(b);
+    float la=luma(A[0],A[1],A[2]), lb=luma(B[0],B[1],B[2]);
+    float chroma=0.f;
+    for(int c=0;c<3;++c) chroma+=std::fabs((A[c]-la)-(B[c]-lb));
+    chroma/=3.f;
+    return std::max(0.f, 1.f-chroma*3.2f-std::fabs(la-lb)*0.85f);
+}
+
 // Replace a translucent square highlight with the colour learned at calibration.
 // This makes highlighted pieces, including pieces whose opposite-background template
 // was synthesized from the starting position, comparable with normal templates.
@@ -198,7 +239,13 @@ SquarePatch normalizeHighlightedPatch(const SquarePatch& obs,const PatchRGB& fro
     return out;
 }
 
-float patchMatchScore(const SquarePatch& obs,const SquarePatch& tmpl,int pi) {
+struct ShapeF { float v[8]; };
+ShapeF shapeOf(const SquarePatch& p);
+float shapeSim(const ShapeF& a,const ShapeF& b);
+float pieceInkSim(const SquarePatch& a,const SquarePatch& b);
+
+float patchMatchScore(const SquarePatch& obs,const SquarePatch& tmpl,int pi,
+                     const ShapeF* obsShape=nullptr,const ShapeF* tmplShape=nullptr) {
     float rgbSim=l1SimilarityRGB(obs,tmpl);
     float rgbZNCC=znccFloat(obs.rgb.data(),tmpl.rgb.data(),SquarePatch::kPixels*3);
     float gradZNCC=znccFloat(obs.grad.data(),tmpl.grad.data(),SquarePatch::kPixels);
@@ -209,7 +256,159 @@ float patchMatchScore(const SquarePatch& obs,const SquarePatch& tmpl,int pi) {
             return 0.20f*rgbSim+0.80f*emptyGradSim+0.15f;
         return 0.45f*rgbSim+0.55f*emptyGradSim-0.25f;
     }
-    return 0.40f*rgbSim+0.30f*rgbZNCC+0.30f*gradZNCC-0.15f*energyDiff;
+    float color=0.30f*rgbSim+0.22f*rgbZNCC+0.20f*gradZNCC+0.28f*pieceInkSim(obs,tmpl)-0.12f*energyDiff;
+    // The silhouette separates a bishop from a pawn when the colours are close.
+    return 0.58f*color+0.42f*((obsShape&&tmplShape)?shapeSim(*obsShape,*tmplShape):shapeSim(shapeOf(obs),shapeOf(tmpl)));
+}
+
+// Silhouette, not edge direction. Direction is similar for every piece;
+// the body is not: a rook is wide at the top, a pawn is a small head, a knight leans.
+ShapeF shapeOf(const SquarePatch& p) {
+    constexpr int D=SquarePatch::kDim;
+    PatchRGB bg=patchBorderColour(p);
+    float lb=luma(bg[0],bg[1],bg[2]);
+    int on[SquarePatch::kPixels]={};
+    int n=0, top=0, mid=0, bot=0, left=0, right=0;
+    int rowN[D]={};
+    int minX=D, maxX=-1, minY=D, maxY=-1;
+    float cy=0.f;
+    for(int y=1;y<D-1;++y) for(int x=1;x<D-1;++x) {
+        int i=y*D+x;
+        PatchRGB q{p.rgb[i*3],p.rgb[i*3+1],p.rgb[i*3+2]};
+        float lq=luma(q[0],q[1],q[2]);
+        if(patchColourDistance(q,bg)<=0.10f && std::fabs(lq-lb)<=0.12f) continue;
+        on[i]=1;
+        ++n;
+        rowN[y]++;
+        cy+=y;
+        if(y<D/3) ++top;
+        else if(y<2*D/3) ++mid;
+        else ++bot;
+        if(x<D/2) ++left; else ++right;
+        minX=std::min(minX,x); maxX=std::max(maxX,x);
+        minY=std::min(minY,y); maxY=std::max(maxY,y);
+    }
+    ShapeF f{};
+    if(n<6) {
+        f.v[4]=0.5f;
+        f.v[6]=0.5f;
+        return f;
+    }
+    auto band=[&](int y0,int y1){
+        int m=0;
+        for(int y=y0;y<=y1&&y<D;++y) m=std::max(m,rowN[y]);
+        return m;
+    };
+    int topW=band(2,7), botW=band(12,17);
+    int bbox=std::max(1,(maxX-minX+1)*(maxY-minY+1));
+    f.v[0]=n/(float)SquarePatch::kPixels;
+    f.v[1]=top/(float)n;
+    f.v[2]=mid/(float)n;
+    f.v[3]=bot/(float)n;
+    f.v[4]=topW/(float)(topW+botW+1);
+    f.v[5]=std::fabs(left-right)/(float)n;
+    f.v[6]=cy/(n*(D-1));
+    f.v[7]=n/(float)bbox;
+    (void)on;
+    return f;
+}
+
+float shapeSim(const ShapeF& a,const ShapeF& b) {
+    float dot=0, na=0, nb=0;
+    for(int i=0;i<8;++i) {
+        dot+=a.v[i]*b.v[i];
+        na+=a.v[i]*a.v[i];
+        nb+=b.v[i]*b.v[i];
+    }
+    return dot/(std::sqrt(na*nb)+1e-4f);
+}
+
+// Two-layer network. The only labeled pieces we ever see are the starting
+// position, so it is trained from those templates and used only to break a tie.
+struct PieceNet {
+    float w1[8*12]{};
+    float b1[12]{};
+    float w2[12*13]{};
+    float b2[13]{};
+    bool ok=false;
+
+    int predict(const ShapeF& x, float& prob) const {
+        float h[12];
+        for(int j=0;j<12;++j) {
+            float s=b1[j];
+            for(int i=0;i<8;++i) s+=w1[i*12+j]*x.v[i];
+            h[j]=s>0.f?s:0.f;
+        }
+        float o[13], m=-1e9f;
+        for(int c=0;c<13;++c) {
+            float s=b2[c];
+            for(int j=0;j<12;++j) s+=w2[j*13+c]*h[j];
+            o[c]=s;
+            if(s>m) m=s;
+        }
+        float sum=0;
+        int best=0;
+        for(int c=0;c<13;++c) {
+            o[c]=std::exp(o[c]-m);
+            sum+=o[c];
+            if(o[c]>o[best]) best=c;
+        }
+        prob=sum>0?o[best]/sum:0;
+        return best;
+    }
+};
+
+PieceNet trainPieceNet(const CalibrationData& cal) {
+    PieceNet n;
+    for(int i=0;i<8*12;++i) n.w1[i]=((i*37%100)-50)/800.f;
+    for(int i=0;i<12*13;++i) n.w2[i]=((i*53%100)-50)/500.f;
+    ShapeF xs[26];
+    int ys[26];
+    int N=0;
+    for(int pi=0;pi<13;++pi) for(int sc=0;sc<2;++sc) {
+        if(!cal.hasTemplate[pi][sc]) continue;
+        xs[N]=shapeOf(cal.templates[pi][sc]);
+        ys[N]=pi;
+        if(++N==26) break;
+    }
+    if(N<8) return n;
+    const float lr=0.08f;
+    for(int ep=0;ep<40;++ep) {
+        for(int s=0;s<N;++s) {
+            float h[12], z[12];
+            for(int j=0;j<12;++j) {
+                float a=n.b1[j];
+                for(int i=0;i<8;++i) a+=n.w1[i*12+j]*xs[s].v[i];
+                z[j]=a;
+                h[j]=a>0.f?a:0.f;
+            }
+            float o[13], m=-1e9f;
+            for(int c=0;c<13;++c) {
+                float a=n.b2[c];
+                for(int j=0;j<12;++j) a+=n.w2[j*13+c]*h[j];
+                o[c]=a;
+                if(a>m) m=a;
+            }
+            float sum=0;
+            for(int c=0;c<13;++c) { o[c]=std::exp(o[c]-m); sum+=o[c]; }
+            float g[13], dh[12]={};
+            for(int c=0;c<13;++c) g[c]=o[c]/sum-(c==ys[s]?1.f:0.f);
+            for(int c=0;c<13;++c) for(int j=0;j<12;++j) dh[j]+=g[c]*n.w2[j*13+c];
+            for(int c=0;c<13;++c) {
+                n.b2[c]-=lr*g[c];
+                for(int j=0;j<12;++j)
+                    n.w2[j*13+c]-=lr*(g[c]*h[j]+0.001f*n.w2[j*13+c]);
+            }
+            for(int j=0;j<12;++j) {
+                float d=z[j]>0.f?dh[j]:0.f;
+                n.b1[j]-=lr*d;
+                for(int i=0;i<8;++i)
+                    n.w1[i*12+j]-=lr*(d*xs[s].v[i]+0.001f*n.w1[i*12+j]);
+            }
+        }
+    }
+    n.ok=true;
+    return n;
 }
 
 } // namespace
@@ -460,12 +659,32 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
     if (!img.valid() || !rect.valid() || !cal.calibrated) return out;
 
     float confSum = 0.0f;
+    uint64_t calKey = 1469598103934665603ull;
+    calKey ^= (uint64_t)cal.whiteAtBottom << 1;
+    if (cal.hasTemplate[1][0]) {
+        calKey ^= (uint64_t)(cal.templates[1][0].gradEnergy * 1000000.f);
+        calKey ^= (uint64_t)(cal.templates[1][0].rgb[0] * 1000000.f) << 21;
+    }
+    struct NetCache { uint64_t key = 0; PieceNet net; };
+    static NetCache cache;
+    if (cache.key != calKey || !cache.net.ok) {
+        cache.net = trainPieceNet(cal);
+        cache.key = calKey;
+    }
+    PieceNet& net = cache.net;
+    ShapeF tmplShape[13][2];
+    bool haveTmplShape[13][2] = {};
+    for (int pi = 0; pi < 13; ++pi) for (int sc = 0; sc < 2; ++sc) {
+        if (!cal.hasTemplate[pi][sc]) continue;
+        tmplShape[pi][sc] = shapeOf(cal.templates[pi][sc]);
+        haveTmplShape[pi][sc] = true;
+    }
     for (int r = 0; r < 8; ++r) {
         for (int f = 0; f < 8; ++f) {
             int sq = makeSquare(f, r);
             int sc = isLightSquare(f, r) ? 1 : 0;
-            auto obsBuf = std::make_unique<SquarePatch>(extractSquarePatch(img, rect, f, r, cal.whiteAtBottom));
-            const SquarePatch& obs = *obsBuf;
+            SquarePatch obs = extractSquarePatch(img, rect, f, r, cal.whiteAtBottom);
+            ShapeF obsShape = shapeOf(obs);
 
             float bestScore = -1e9f;
             float secondScore = -1e9f;
@@ -478,17 +697,22 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                     if(!cal.hasTemplate[pi][sc])continue;
                     float score;
                     if(!adjustTemplates) {
-                        score=patchMatchScore(patch,cal.templates[pi][sc],pi);
+                        const ShapeF* ts = haveTmplShape[pi][sc] ? &tmplShape[pi][sc] : nullptr;
+                        score=patchMatchScore(patch,cal.templates[pi][sc],pi,&obsShape,ts);
                     } else {
                         const auto& empty=cal.templates[0][sc];
                         PatchRGB learned=patchBorderColour(empty);
-                        auto adjustedBuf=std::make_unique<SquarePatch>(normalizeHighlightedPatch(cal.templates[pi][sc],learned,observedBg,.16f));
-                        const SquarePatch& adjusted=*adjustedBuf;
+                        SquarePatch adjusted=normalizeHighlightedPatch(cal.templates[pi][sc],learned,observedBg,.16f);
                         score=patchMatchScore(patch,adjusted,pi);
                     }
                     if(score>best) {
                         second=best;best=score;winner=pi;
                     } else if(score>second)second=score;
+                    // An obvious empty square does not need the other twelve templates.
+                    if(pi==0 && !adjustTemplates && best>=0.90f) {
+                        second=best-0.20f;
+                        break;
+                    }
                 }
                 bestScore=best;secondScore=second;bestPiece=winner;
             };
@@ -502,8 +726,7 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                    plausibleEmptyColour(obs,cal.templates[0][sc])) {
                     float originalBest=bestScore,originalSecond=secondScore;
                     int originalPiece=bestPiece;
-                    auto normalizedBuf=std::make_unique<SquarePatch>(normalizeHighlightedPatch(obs,observedBg,learnedBg,.16f));
-                    const SquarePatch& normalized=*normalizedBuf;
+                    SquarePatch normalized=normalizeHighlightedPatch(obs,observedBg,learnedBg,.16f);
                     classify(normalized,false,unused);
 
                     // Also render learned templates onto the highlighted background.
@@ -519,6 +742,21 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                     }
                     if(originalBest>bestScore) {
                         bestScore=originalBest;secondScore=originalSecond;bestPiece=originalPiece;
+                    }
+                }
+            }
+
+            // The network only breaks a close call, and only if the template
+            // score of its class is already nearly as good.
+            if(net.ok && bestScore-secondScore<0.045f && bestScore<0.90f) {
+                float prob=0;
+                int pred=net.predict(shapeOf(obs), prob);
+                if(prob>=0.62f && pred!=bestPiece && cal.hasTemplate[pred][sc]) {
+                    float alt=patchMatchScore(obs, cal.templates[pred][sc], pred);
+                    if(alt+0.03f>=bestScore) {
+                        secondScore=bestScore;
+                        bestScore=alt;
+                        bestPiece=pred;
                     }
                 }
             }

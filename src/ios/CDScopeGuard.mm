@@ -42,6 +42,35 @@
     return NO;
 }
 
++ (BOOL)isBrowserHost {
+    NSString *l = NSBundle.mainBundle.bundleIdentifier.lowercaseString ?: @"";
+    if (!l.length) return NO;
+    NSArray<NSString *> *exact = @[
+        @"com.google.chrome.ios",
+        @"com.brave.ios.browser",
+        @"com.apple.mobilesafari",
+        @"org.mozilla.ios.firefox",
+        @"com.microsoft.msedge",
+        @"com.opera.operatouch",
+        @"com.duckduckgo.mobile.ios",
+        @"com.vivaldi.vivaldi",
+        @"com.hammerandchisel.discord"
+    ];
+    if ([exact containsObject:l]) return YES;
+    for (NSString *tok in @[@"chrome", @"safari", @"firefox", @"brave", @"msedge",
+                            @"browser", @"webkit", @"opera", @"vivaldi", @"duckduckgo", @"discord"]) {
+        if ([l containsString:tok]) return YES;
+    }
+    return NO;
+}
+
++ (BOOL)forbidsWindowDrawing {
+    if ([self isBrowserHost]) return YES;
+    // Unity draws through a Metal surface. drawViewHierarchyInRect: kills the process.
+    if (NSClassFromString(@"UnityFramework") != Nil) return YES;
+    return NO;
+}
+
 + (BOOL)isVisionOnlyHost {
     return [self isVisionOnlyHostBundleID:NSBundle.mainBundle.bundleIdentifier];
 }

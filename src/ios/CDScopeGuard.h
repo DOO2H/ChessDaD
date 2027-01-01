@@ -13,6 +13,10 @@ NS_ASSUME_NONNULL_BEGIN
 // In these hosts ChessDaD uses vision-only capture with ZERO ObjC reflection and ZERO host view-hierarchy walking.
 + (BOOL)isVisionOnlyHost;
 + (BOOL)isVisionOnlyHostBundleID:(nullable NSString *)bundleID;
+// Real browsers and Discord. Chess.com is React Native and is NOT one of these.
++ (BOOL)isBrowserHost;
+// Window drawing crashes these processes. Capture must use a web snapshot or skip the frame.
++ (BOOL)forbidsWindowDrawing;
 @end
 
 NS_ASSUME_NONNULL_END

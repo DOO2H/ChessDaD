@@ -98,13 +98,20 @@
     chessdad::RGBImage out;
     if (![NSThread isMainThread] || !window || window.hidden) return out;
     if ([NSStringFromClass([window class]) isEqualToString:@"CDOverlayWindow"]) return out;
+    // Browsers, Discord and Unity crash inside drawViewHierarchyInRect:. Never call it there.
+    if ([CDScopeGuard forbidsWindowDrawing]) return out;
     if (!window.windowScene || window.windowScene.activationState != UISceneActivationStateForegroundActive) return out;
+    // drawViewHierarchyInRect: deadlocks the main thread if it is re-entered
+    // from layout, display, or a second timer fire.
+    static BOOL inCapture = NO;
+    if (inCapture) return out;
 #ifdef __APPLE__
     // Memory guard: refuse snapshot if process has < 48 MB available (prevents Jetsam kill in Chrome/Discord)
     size_t avail = os_proc_available_memory();
     if (avail > 0 && avail < (48u * 1024u * 1024u)) return out;
 #endif
     @autoreleasepool {
+    inCapture = YES;
     @try {
 
     CGSize sz = window.bounds.size;
@@ -134,6 +141,8 @@
         NSLog(@"[ChessDaD] captureWindowRGB exception guarded: %@", e);
         out.data.clear();
         out.width = out.height = 0;
+    } @finally {
+        inCapture = NO;
     }
     }
     return out;

@@ -123,6 +123,36 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
             [m setObject:@1013 forKey:@"schema"];
             CDSaveProfile(jbRoot, bundleID, m);
         }
+        // v1.0.14: a crash after the board was found (vision/overlay/engine) is shared by
+        // every capture strategy. 1.0.13 still demoted that to screen-only-manual, which
+        // stopped the timer so the arrows froze on the last move.
+        if ([[m objectForKey:@"schema"] intValue] < 1014) {
+            Strategy cur = CDCurrent(m, visionOnly);
+            BOOL sharedCrash = NO;
+            for (id item in [m objectForKey:@"history"]) {
+                if (![item isKindOfClass:[NSString class]]) continue;
+                NSString *line = (NSString *)item;
+                if ([line containsString:@"capture.vision.detect"] ||
+                    [line containsString:@"capture.overlay.draw"] ||
+                    [line containsString:@"capture.result.dispatch"]) {
+                    sharedCrash = YES;
+                    break;
+                }
+            }
+            BOOL windowCrashed = [[m objectForKey:@"windowSnapshotCrashed"] boolValue];
+            if (cur == Strategy::ManualTap && sharedCrash && !windowCrashed) {
+                Strategy back = defaultStrategy(visionOnly);
+                [m setObject:[NSString stringWithUTF8String:strategyName(back)] forKey:@"strategy"];
+                [m setObject:@0 forKey:@"failStreak"];
+                [m setObject:@0 forKey:@"insistStreak"];
+                CDAddHistory(m, [NSString stringWithFormat:@"UPGRADE 1.0.14: vision/overlay crash is not a capture failure, screen-only-manual -> %s", strategyName(back)]);
+                CDLog(@"HEAL", @"UPGRADE 1.0.14: %@ leaving screen-only-manual -> %s", bundleID, strategyName(back));
+            } else {
+                CDAddHistory(m, @"UPGRADE 1.0.14: shared-stage crashes no longer demote");
+            }
+            [m setObject:@1014 forKey:@"schema"];
+            CDSaveProfile(jbRoot, bundleID, m);
+        }
         Strategy s = CDCurrent(m, visionOnly);
         if (![[NSString stringWithUTF8String:strategyName(s)] isEqualToString:[m objectForKey:@"strategy"]]) {
             [m setObject:[NSString stringWithUTF8String:strategyName(s)] forKey:@"strategy"];
@@ -142,6 +172,14 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
         Strategy cur = CDCurrent(m, visionOnly);
         NSString *st = stage.length ? stage : @"unknown";
         Strategy next = nextStrategy(cur, st.UTF8String ?: "", visionOnly);
+        if (next == cur) {
+            NSString *line = [NSString stringWithFormat:@"AUTO-HEAL: %@ crashed at %@ with %s; shared stage, keeping strategy",
+                              bundleID, st, strategyName(cur)];
+            CDAddHistory(m, line);
+            CDSaveProfile(nil, bundleID, m);
+            CDLog(@"HEAL", @"%@", line);
+            return cur;
+        }
         if ([st hasPrefix:@"capture.snapshot"] && ![st hasPrefix:@"capture.snapshot.web"] &&
             (cur == Strategy::WindowSnapshot || cur == Strategy::NativeReflection || cur == Strategy::ManualTap)) {
             [m setObject:@(YES) forKey:@"windowSnapshotCrashed"];

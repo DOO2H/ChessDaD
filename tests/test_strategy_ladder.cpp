@@ -21,7 +21,9 @@ int main() {
     ok(s == Strategy::WindowSnapshot, "native reflection crash demotes to window-snapshot");
 
     s = nextStrategy(Strategy::WindowSnapshot, "capture.discovery.report", true);
-    ok(s == Strategy::WebViewSnapshot, "shared stage demotes one step");
+    ok(s == Strategy::WindowSnapshot, "shared stage does not demote");
+    s = nextStrategy(Strategy::WebViewSnapshot, "capture.vision.detect", true);
+    ok(s == Strategy::WebViewSnapshot, "vision crash does not demote");
 
     ok(!strategyUsesStage(Strategy::WebViewSnapshot, "capture.snapshot"), "wkwebview strategy does not use window snapshot stage");
     ok(strategyUsesStage(Strategy::WindowSnapshot, "capture.snapshot"), "window strategy uses window snapshot stage");

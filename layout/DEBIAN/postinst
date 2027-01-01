@@ -35,9 +35,9 @@ if [ -d "$APP_SUPPORT" ]; then
   fi
 fi
 USER_DATA="$JB_PREFIX/var/mobile/Library/ChessDaD"
-mkdir -p "$USER_DATA" 2>/dev/null || true
-chown 501:501 "$USER_DATA" 2>/dev/null || true
-chmod 0755 "$USER_DATA" 2>/dev/null || true
+mkdir -p "$USER_DATA/diag" 2>/dev/null || true
+chown 501:501 "$USER_DATA" "$USER_DATA/diag" 2>/dev/null || true
+chmod 0755 "$USER_DATA" "$USER_DATA/diag" 2>/dev/null || true
 HELPER="$JB_PREFIX/usr/libexec/chessdad-helper"
 if [ -x "$HELPER" ]; then
   chown 0:0 "$HELPER"
@@ -47,5 +47,9 @@ if [ -x "$JB_PREFIX/usr/bin/chessdad-bind" ]; then
   "$JB_PREFIX/usr/bin/chessdad-bind" || true
 elif command -v chessdad-bind >/dev/null 2>&1; then
   chessdad-bind || true
+fi
+FILTER_PLIST="$JB_PREFIX/Library/MobileSubstrate/DynamicLibraries/ChessDaD.plist"
+if [ -f "$FILTER_PLIST" ]; then
+  chmod 0644 "$FILTER_PLIST" 2>/dev/null || true
 fi
 exit 0

@@ -8,6 +8,9 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#ifdef __APPLE__
+#include <os/proc.h>
+#endif
 
 // Stockfish 19 headers
 #include "attacks.h"
@@ -30,7 +33,8 @@ void ensureSFGlobals() {
     });
 }
 
-bool validateNNUEFile(const std::string& path, std::string& errOut) {
+bool validateNNUEFile(const std::string& path, uint64_t& sizeOut, std::string& errOut) {
+    sizeOut = 0;
     if (path.empty()) {
         errOut = "NNUE path is empty";
         return false;
@@ -50,6 +54,7 @@ bool validateNNUEFile(const std::string& path, std::string& errOut) {
         errOut = "NNUE file is unreadable or truncated (" + std::to_string(sz) + " bytes): " + path;
         return false;
     }
+    sizeOut = static_cast<uint64_t>(sz);
     std::ifstream in(p, std::ios::binary);
     if (!in.is_open() || !in.good()) {
         errOut = "Cannot open NNUE file (" + std::string(std::strerror(errno)) + "): " + path;
@@ -97,6 +102,8 @@ struct StockfishWrapper::Impl {
     EngineConfig                       lastCfg{};
     bool                               initialized = false;
     bool                               networkVerified = false;
+    int                                maxSafeHashMB = 16;
+    int                                maxSafeThreads = 2;
     std::string                        nnuePath;
     std::string                        lastError;
 
@@ -112,6 +119,35 @@ StockfishWrapper::~StockfishWrapper() {
     stop();
 }
 
+bool StockfishWrapper::checkMemoryBudget(uint64_t nnueBytes, int requestedHashMB, int requestedThreads,
+                                         uint64_t availableBytes, int& safeHashMB, int& safeThreads,
+                                         std::string& errOut) {
+    // 0 means platform did not report a limit (e.g., Linux test host) -> allow conservative defaults.
+    safeHashMB = std::clamp(requestedHashMB, 4, 32);
+    safeThreads = std::clamp(requestedThreads, 1, 2);
+    if (availableBytes == 0) return true;
+
+    constexpr uint64_t kMB = 1024ULL * 1024ULL;
+    constexpr uint64_t kHeadroomBytes = 28ULL * kMB; // Stockfish runtime + UIKit headroom
+    uint64_t minRequired = nnueBytes + 8ULL * kMB + kHeadroomBytes;
+    if (availableBytes < minRequired) {
+        std::ostringstream oss;
+        oss << "Insufficient process memory for Stockfish NNUE ("
+            << (availableBytes / kMB) << " MB free, need >= "
+            << (minRequired / kMB) << " MB)";
+        errOut = oss.str();
+        return false;
+    }
+    uint64_t slack = availableBytes - nnueBytes - kHeadroomBytes;
+    int maxHash = static_cast<int>(slack / kMB);
+    if (maxHash < safeHashMB) safeHashMB = std::max(4, maxHash);
+    if (availableBytes < nnueBytes + 110ULL * kMB) {
+        safeThreads = 1;
+        if (safeHashMB > 16) safeHashMB = 16;
+    }
+    return true;
+}
+
 bool StockfishWrapper::initialize(const std::string& nnuePath) {
     std::lock_guard<std::mutex> lock(impl_->mtx);
     impl_->initialized = false;
@@ -121,10 +157,25 @@ bool StockfishWrapper::initialize(const std::string& nnuePath) {
     // Validate NNUE file BEFORE starting Stockfish so Engine::go() -> verify_network()
     // can NEVER call exit(EXIT_FAILURE) and kill the host game process.
     std::string err;
-    if (!validateNNUEFile(nnuePath, err)) {
+    uint64_t nnueBytes = 0;
+    if (!validateNNUEFile(nnuePath, nnueBytes, err)) {
         impl_->lastError = err;
         return false;
     }
+
+    // Jetsam guard: check available process memory on iOS before loading ~94 MB NNUE + Hash.
+    uint64_t availBytes = 0;
+#ifdef __APPLE__
+    availBytes = static_cast<uint64_t>(os_proc_available_memory());
+#endif
+    int safeHash = 16;
+    int safeThreads = 2;
+    if (!checkMemoryBudget(nnueBytes, 16, 2, availBytes, safeHash, safeThreads, err)) {
+        impl_->lastError = err;
+        return false;
+    }
+    impl_->maxSafeHashMB = safeHash;
+    impl_->maxSafeThreads = safeThreads;
 
     ensureSFGlobals();
 
@@ -139,9 +190,9 @@ bool StockfishWrapper::initialize(const std::string& nnuePath) {
         impl_->setOption("EvalFile", nnuePath);
         impl_->nnuePath = nnuePath;
 
-        // Apply safe iPhone 13 Pro Max defaults
-        impl_->setOption("Threads", "2");
-        impl_->setOption("Hash", "64");
+        // Apply Jetsam-safe mobile defaults
+        impl_->setOption("Threads", std::to_string(safeThreads));
+        impl_->setOption("Hash", std::to_string(safeHash));
         impl_->setOption("MultiPV", "3");
 
         impl_->networkVerified = true;

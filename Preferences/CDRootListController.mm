@@ -1,5 +1,6 @@
 #import "CDRootListController.h"
 #import "CDTargetPicker.h"
+#import "CDLogViewController.h"
 #import "../src/ios/CDAppDiscovery.h"
 #include <roothide.h>
 #include <notify.h>
@@ -72,6 +73,22 @@ static NSDictionary *CDReadNewestPrefs(void) {
         UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:picker];
         __weak UINavigationController *weakNav=nav;
         picker.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc]
+            initWithBarButtonSystemItem:UIBarButtonSystemItemDone primaryAction:
+            [UIAction actionWithHandler:^(UIAction *action) {
+                [weakNav dismissViewControllerAnimated:YES completion:nil];
+            }]];
+        [self presentViewController:nav animated:YES completion:nil];
+    }
+}
+
+- (void)openDiagnosticLogs:(PSSpecifier *)specifier {
+    CDLogViewController *vc = [[CDLogViewController alloc] init];
+    if (self.navigationController) {
+        [self.navigationController pushViewController:vc animated:YES];
+    } else {
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+        __weak UINavigationController *weakNav = nav;
+        vc.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
             initWithBarButtonSystemItem:UIBarButtonSystemItemDone primaryAction:
             [UIAction actionWithHandler:^(UIAction *action) {
                 [weakNav dismissViewControllerAnimated:YES completion:nil];

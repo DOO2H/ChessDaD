@@ -4,8 +4,9 @@
 @implementation CDBoardCapture
 
 + (nullable UIWindow *)findHostGameWindow {
+    @try {
     UIApplication *app = UIApplication.sharedApplication;
-    if (!app) return nil;
+    if (!app || app.applicationState != UIApplicationStateActive) return nil;
 
     // Prefer active foreground UIWindowScene on iOS 16
     for (UIScene *scene in app.connectedScenes) {
@@ -24,6 +25,7 @@
         }
     }
     return nil;
+    } @catch (NSException *e) { (void)e; return nil; }
 }
 
 + (void)scanView:(UIView *)view inWindow:(UIWindow *)window bestRect:(CGRect *)bestRect bestScore:(CGFloat *)bestScore depth:(int)depth {
@@ -62,13 +64,17 @@
     if (!window) return CGRectZero;
     CGRect best = CGRectZero;
     CGFloat bestScore = 0.0;
-    [self scanView:window inWindow:window bestRect:&best bestScore:&bestScore depth:0];
+    @try {
+        [self scanView:window inWindow:window bestRect:&best bestScore:&bestScore depth:0];
+    } @catch (NSException *e) { (void)e; }
     return best;
 }
 
 + (chessdad::RGBImage)captureWindowRGB:(UIWindow *)window {
     chessdad::RGBImage out;
-    if (!window) return out;
+    if (!window || window.hidden) return out;
+    if (window.windowScene && window.windowScene.activationState != UISceneActivationStateForegroundActive) return out;
+    @try {
 
     CGSize sz = window.bounds.size;
     int W = (int)floor(sz.width);
@@ -107,6 +113,11 @@
     }
     CGContextDrawImage(bmp, CGRectMake(0, 0, W, H), cgImg);
     CGContextRelease(bmp);
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] captureWindowRGB exception guarded: %@", e);
+        out.data.clear();
+        out.width = out.height = 0;
+    }
     return out;
 }
 

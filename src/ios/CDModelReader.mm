@@ -34,7 +34,8 @@ std::string normalizedName(NSString *s) {
 }
 bool relevant(const std::string& n0) {
     std::string n=lower(n0);
-    return contains(n,"board")||contains(n,"chess")||contains(n,"game")||contains(n,"move")||contains(n,"fen");
+    if(contains(n,"pasteboard")||contains(n,"keyboard")||contains(n,"storyboard")||contains(n,"clipboard"))return false;
+    return contains(n,"board")||contains(n,"chess")||contains(n,"game")||contains(n,"move")||contains(n,"fen")||contains(n,"pgn");
 }
 bool ownClass(Class c) {
     std::string n=str(class_getName(c));
@@ -51,7 +52,8 @@ bool unsafeReflectClass(Class c) {
     // Never invoke arbitrary ObjC getters/ivars on Swift-mangled, Unity, Metal, AdSDK, GameKit, or system UI classes.
     static const char* skip[]={
         "_Tt","__Swift","Swift.","Unity","MTL","EAGL","CAEAGL","CAMetal",
-        "GAD","FBSDK","FIR","APM","SK","GK","AV","WK","UI","NS","CA","CF","OS_"
+        "GAD","FBSDK","FIR","APM","SK","GK","AV","WK","UI","NS","CA","CF","OS_",
+        "CRW","Chrome","Brave","Web","Browser","Tab","SF","MOZ","FxiOS","GURL","BVC","Omnibox","DCD","Discord","RCT","RNS","RN","EX"
     };
     for(auto p:skip)if(n.rfind(p,0)==0)return true;
     return false;

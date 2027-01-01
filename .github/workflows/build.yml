@@ -69,10 +69,8 @@ jobs:
           for ARCH in arm64 arm64e; do
             echo "==> Compiling Stockfish 19 ($ARCH)..."
             TARGET_TRIPLE="${ARCH}-apple-ios15.0"
+            # Keep native Apple arm64e PAC ABI (do NOT pass -march=armv8.2-a which strips armv8.3-a pauth!)
             SIMD_FLAGS="-DUSE_NEON=8"
-            if [ "$ARCH" = "arm64e" ]; then
-              SIMD_FLAGS="-DUSE_NEON=8 -DUSE_NEON_DOTPROD -march=armv8.2-a+dotprod"
-            fi
             rm -f "/tmp/chessdad-build-failed-$ARCH"
             for f in $SF_FILES; do
               { "$CXX_BIN" -target "$TARGET_TRIPLE" -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 \
@@ -119,6 +117,29 @@ jobs:
 
           test "$(find dist -maxdepth 1 -name '*.deb' | wc -l)" -eq 2
           ls -lh dist/
+
+          echo "==> Package-level verification of built .deb files..."
+          python3 - <<'PYEOF'
+import glob, plistlib, subprocess, tempfile
+from pathlib import Path
+
+debs = sorted(glob.glob("dist/*.deb"))
+assert len(debs) == 2, f"Expected 2 debs, got {debs}"
+for deb in debs:
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(["dpkg-deb", "-x", deb, td], check=True)
+        plists = list(Path(td).rglob("ChessDaD.plist"))
+        filter_plists = [p for p in plists if "DynamicLibraries" in str(p)]
+        assert len(filter_plists) == 1, f"Expected 1 DynamicLibraries/ChessDaD.plist in {deb}, got {filter_plists}"
+        with open(filter_plists[0], "rb") as f:
+            data = plistlib.load(f)
+        assert data == {"Filter": {"Bundles": ["com.doo2h.chessdad.disabled"]}}, f"Bad filter in {deb}: {data}"
+        dylibs = list(Path(td).rglob("ChessDaD.dylib"))
+        assert len(dylibs) == 1, f"Missing ChessDaD.dylib in {deb}"
+        nnues = list(Path(td).rglob("nn-1a298aa575a0.nnue"))
+        assert len(nnues) == 1 and nnues[0].stat().st_size > 90_000_000, f"Missing/bad NNUE in {deb}"
+        print(f"VERIFIED {deb}: inert Filter={data}, dylib={dylibs[0].stat().st_size}B, nnue={nnues[0].stat().st_size}B")
+PYEOF
 
       - name: Upload .deb Artifacts
         uses: actions/upload-artifact@v4

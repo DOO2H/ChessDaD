@@ -20,6 +20,14 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>action</key>
+			<string>openDiagnosticLogs:</string>
+			<key>label</key>
+			<string>سجل التشخيص (نسخ/تصدير) • Diagnostic Logs</string>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>عام • General</string>
@@ -64,7 +72,7 @@
 			<key>label</key>
 			<string>محرك Stockfish 19 • Engine &amp; Strength</string>
 			<key>footerText</key>
-			<string>مضبوط افتراضياً لـ iPhone 13 Pro Max (A15): نواتا الأداء (2 Threads) و 64MB Hash لتجنب الحرارة وقيود الذاكرة.</string>
+			<string>مضبوط افتراضياً لـ iPhone 13 Pro Max (A15): نواتا الأداء (2 Threads) و 16MB Hash لتجنب الحرارة وقيود الذاكرة.</string>
 		</dict>
 		<dict>
 			<key>cell</key>

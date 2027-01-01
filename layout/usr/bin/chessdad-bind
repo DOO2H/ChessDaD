@@ -34,19 +34,18 @@ atomic_write() {
   return 1
 }
 
-is_valid_reverse_dns() {
+is_valid_bundle_id() {
   case "$1" in
-    ""|.*|*.|*..*|*[!A-Za-z0-9._-]*) return 1 ;;
-    *.*) return 0 ;;
-    *) return 1 ;;
+    ""|*..*|*/*|*[!A-Za-z0-9._-]*) return 1 ;;
+    *) return 0 ;;
   esac
 }
 
 is_blocked_id() {
-  is_valid_reverse_dns "$1" || return 0
+  is_valid_bundle_id "$1" || return 0
   L="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
   case "$L" in
-    com.chess.*|*chess.com*|*lichess*|*chess24*|*playmagnus*|*chesskingdom*|*socialchess*|*chessonline*|*chessfriends*|*chessuniverse*|*chessable*|*redhotpawn*|*com.woodchop.chess*|*com.hapticapps.chess*|*com.hapticapps.ctl*|*com.miniclip.chess*|*chessfusion*|*com.gravity.tfa*|com.apple|com.apple.*|*com.doo2h.chessdad*)
+    com.chess.*|*chess.com*|*lichess*|*chess24*|*playmagnus*|*chesskingdom*|*socialchess*|*chessonline*|*chessfriends*|*chessuniverse*|*chessable*|*redhotpawn*|*com.woodchop.chess*|*com.hapticapps.chess*|*com.hapticapps.ctl*|*com.miniclip.chess*|*chessfusion*|*com.gravity.tfa*|com.apple.springboard|com.apple.preferences|com.apple.backboardd|com.apple.mediaserverd|com.apple.loginwindow|*com.doo2h.chessdad*)
       return 0
       ;;
   esac
@@ -70,8 +69,8 @@ shell_fallback_resolve() {
   BEST_SCORE=0
   BEST_BID=""
   BEST_EXE=""
-  APP_ROOTS="/var/containers/Bundle/Application $JB_PREFIX/var/containers/Bundle/Application"
-  [ -n "${CHESSDAD_APP_ROOT:-}" ] && APP_ROOTS="$CHESSDAD_APP_ROOT/var/containers/Bundle/Application"
+  APP_ROOTS="/var/containers/Bundle/Application $JB_PREFIX/var/containers/Bundle/Application /Applications $JB_PREFIX/Applications"
+  [ -n "${CHESSDAD_APP_ROOT:-}" ] && APP_ROOTS="$CHESSDAD_APP_ROOT/var/containers/Bundle/Application $CHESSDAD_APP_ROOT/Applications"
   for ROOT in $APP_ROOTS; do
     [ -d "$ROOT" ] || continue
     for info in "$ROOT"/*/*.app/Info.plist "$ROOT"/*.app/Info.plist; do

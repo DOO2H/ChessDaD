@@ -1,4 +1,5 @@
 #import "../ios/CDAppDiscovery.h"
+#import "../ios/CDLogger.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
@@ -114,8 +115,9 @@ int main(int argc,char **argv) {
     if(!readOnly&&geteuid()!=0){fprintf(stderr,"ChessDaD helper requires root privileges (uid=%u euid=%u sandboxed=%s).\n",(unsigned)getuid(),(unsigned)geteuid(),[CDAppDiscovery sandboxStatusDescription].UTF8String);return 1;}
     d=[CDAppDiscovery systemDiscoveryWithJailbreakRoot:jb];
 #else
-    NSString *appRoot=[jb stringByDeletingLastPathComponent];
-    appRoot=[appRoot stringByAppendingPathComponent:@"root"];
+    const char *envRoot=getenv("CHESSDAD_APP_ROOT");
+    NSString *appRoot=(envRoot&&*envRoot)?[NSString stringWithUTF8String:envRoot]
+        :[[jb stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"root"];
     d=[CDAppDiscovery discoveryWithJailbreakRoot:jb applicationRoot:appRoot];
 #endif
     NSString *cmd=[NSString stringWithUTF8String:argv[1]];
@@ -152,8 +154,13 @@ int main(int argc,char **argv) {
         fprintf(stderr,"Invalid helper command.\n");
         return 2;
     }
-    if(!ok){fprintf(stderr,"[ChessDaD] %s\n",error?error.UTF8String:"Operation failed");return 1;}
+    if(!ok){
+        [CDLogger logWithJailbreakRoot:jb tag:@"HELPER" message:[NSString stringWithFormat:@"cmd=%@ FAILED: %@", cmd, error ?: @"Operation failed"]];
+        fprintf(stderr,"[ChessDaD] %s\n",error?error.UTF8String:"Operation failed");
+        return 1;
+    }
     NSString *current=[d currentBundleID];
+    [CDLogger logWithJailbreakRoot:jb tag:@"HELPER" message:[NSString stringWithFormat:@"cmd=%@ OK bound=%@ filter=%@", cmd, current ?: @"disabled", d.filterPath ?: @""]];
     if(error)printf("[ChessDaD] %s\n",error.UTF8String);
     else printf("[ChessDaD] Bound to %s\n",current?current.UTF8String:"");
     printf("[ChessDaD] Filter: %s\n",d.filterPath.UTF8String);

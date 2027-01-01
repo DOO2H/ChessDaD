@@ -35,6 +35,9 @@ public:
     bool isInitialized() const;
     bool hasValidNetwork() const;
     std::string lastError() const;
+    static bool checkMemoryBudget(uint64_t nnueBytes, int requestedHashMB, int requestedThreads,
+                                  uint64_t availableBytes, int& safeHashMB, int& safeThreads,
+                                  std::string& errOut);
 
     // Apply engine options (threads, hash, multiPV, strength/Elo/Skill)
     void applyConfig(const EngineConfig& cfg);

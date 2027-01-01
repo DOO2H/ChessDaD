@@ -1,5 +1,6 @@
 #import "CDController.h"
 #import "CDPaths.h"
+#import "CDLogger.h"
 #import "CDScopeGuard.h"
 #import "CDConfig.h"
 #import "CDBoardCapture.h"
@@ -38,6 +39,7 @@ using namespace chessdad;
     std::atomic<bool>                 _hasValidBoard;
     std::atomic<bool>                 _engineReady;
     std::atomic<bool>                 _engineInitAttempted;
+    std::atomic<bool>                 _engineInitInFlight;
     std::atomic<bool>                 _engineErrorShown;
     std::atomic<bool>                 _visionBusy;
     std::atomic<bool>                 _forceCalibration;
@@ -165,14 +167,21 @@ void CDCollectView(UIView *view,UIWindow *window,NSMutableArray *roots,NSMutable
     if(text.length&&text.length<=10000) {
         [texts addObject:@{@"text":text,@"frame":[NSValue valueWithCGRect:frame]}];
     }
-    // Custom views can expose accessibility elements without subviews.
-    for(id element in view.accessibilityElements) {
-        if(![element respondsToSelector:@selector(accessibilityLabel)])continue;
-        NSString *label=[element accessibilityLabel];
-        if(!label.length||label.length>10000)continue;
-        CGRect screen=[element accessibilityFrame];
-        CGRect f=[window convertRect:screen fromWindow:nil];
-        [texts addObject:@{@"text":label,@"frame":[NSValue valueWithCGRect:f]}];
+    // Custom views can expose accessibility elements without subviews; skip WebKit/Chromium views to avoid IPC stalls/crashes.
+    NSString *clsName = NSStringFromClass(view.class);
+    BOOL isWebView = [clsName hasPrefix:@"WK"] || [clsName hasPrefix:@"CRW"] ||
+                     [clsName containsString:@"WebView"] || [clsName containsString:@"Browser"];
+    if (!isWebView) {
+        @try {
+            for(id element in view.accessibilityElements) {
+                if(![element respondsToSelector:@selector(accessibilityLabel)])continue;
+                NSString *label=[element accessibilityLabel];
+                if(!label.length||label.length>10000)continue;
+                CGRect screen=[element accessibilityFrame];
+                CGRect f=[window convertRect:screen fromWindow:nil];
+                [texts addObject:@{@"text":label,@"frame":[NSValue valueWithCGRect:f]}];
+            }
+        } @catch (NSException *e) { (void)e; }
     }
     for(UIView *sub in view.subviews)CDCollectView(sub,window,roots,texts,depth+1);
     if(![view isKindOfClass:[UIView class]])return;
@@ -207,6 +216,8 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         _lastHoveredToSq = -1;
         _hasValidBoard.store(false);
         _engineReady.store(false);
+        _engineInitAttempted.store(false);
+        _engineInitInFlight.store(false);
         _visionBusy.store(false);
         _forceCalibration.store(false);
         _resync.store(false);
@@ -227,28 +238,32 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     [self loadCalibration];
 
     CDConfig *cfg = [CDConfig sharedConfig];
-    // Lazy-init Stockfish 19 + NNUE ONLY when enabled (never on startup when disabled).
-    if (cfg.enabled) {
-        [self initializeEngineAsync];
-    }
-
-    // Attach passthrough overlay window on main thread (kept hidden when disabled)
+    // Never load Stockfish 19 + 94MB NNUE on app launch (prevents Jetsam kills in browsers/non-chess apps).
+    // Engine initializes lazily only when a real chess board is detected or the user triggers analysis.
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self attachOverlayWindow];
         [self registerDarwinNotifications];
-        [self startHeartbeatTimer];
+        if (cfg.enabled) {
+            [self attachOverlayWindow];
+            [self startHeartbeatTimer];
+        }
     });
 }
 
 - (void)initializeEngineAsync {
+    if (_engineReady.load() || _engineInitInFlight.exchange(true)) return;
     dispatch_async(self.engineQueue, ^{
-        if (self->_engineReady.load() && self->_engine && self->_engine->isInitialized()) return;
+        if (self->_engineReady.load() && self->_engine && self->_engine->isInitialized()) {
+            self->_engineInitInFlight.store(false);
+            return;
+        }
         self->_engine = std::make_unique<StockfishWrapper>();
         NSString *nnue = [CDPaths resolvedNNUEPath];
         bool ready = self->_engine->initialize(nnue ? nnue.UTF8String : "");
         self->_engineReady.store(ready);
         self->_engineInitAttempted.store(true);
+        self->_engineInitInFlight.store(false);
         if (ready) {
+            CDLog(@"ENGINE", @"Stockfish 19 + NNUE initialized OK (%@)", nnue ?: @"nil");
             self.engineErrorMessage = nil;
             dispatch_async(self.visionQueue, ^{
                 if (self->_hasValidBoard.load() && !self->_suspended.load()) {
@@ -259,13 +274,15 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             std::string err = self->_engine ? self->_engine->lastError() : "Engine init failed";
             NSString *msg = [NSString stringWithUTF8String:err.c_str()] ?: @"NNUE load failed";
             self.engineErrorMessage = msg;
+            CDLog(@"ENGINE", @"Stockfish init failed gracefully: %@ (nnue=%@)", msg, nnue ?: @"nil");
             NSLog(@"[ChessDaD] Stockfish init failed gracefully (no crash): %@", msg);
             if ([CDConfig sharedConfig].enabled && !self->_engineErrorShown.exchange(true)) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     BOOL ar = ([CDConfig sharedConfig].language == 0);
-                    [self.overlay showStatusToast:ar
-                        ? @"تعذر تحميل ملف NNUE — راجع تثبيت ChessDaD"
-                        : @"NNUE file unreadable — check ChessDaD install"];
+                    NSString *toast = [msg containsString:@"memory"]
+                        ? (ar ? @"ذاكرة التطبيق غير كافية لمحرك الشطرنج" : @"Insufficient app memory for Stockfish NNUE")
+                        : (ar ? @"تعذر تحميل ملف NNUE — راجع تثبيت ChessDaD" : @"NNUE file unreadable — check ChessDaD install");
+                    [self.overlay showStatusToast:toast];
                 });
             }
         }
@@ -281,7 +298,9 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         self.overlay = [[CDOverlayWindow alloc] initWithWindowScene:scene];
         self.overlay.actionDelegate = self;
         [self.overlay applyConfig:cfg];
+        CDLog(@"OVERLAY", @"Overlay attached (enabled=%d)", cfg.enabled ? 1 : 0);
     } @catch (NSException *e) {
+        CDLog(@"ERROR", @"attachOverlayWindow exception: %@", e);
         NSLog(@"[ChessDaD] attachOverlayWindow exception guarded: %@", e);
     }
 }
@@ -298,7 +317,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             if (cfg.enabled) {
                 self->_suspended.store(false);
                 self->_engineErrorShown.store(false);
-                if (!self->_engineReady.load()) [self initializeEngineAsync];
+                [self startHeartbeatTimer];
                 [self performCaptureCycle];
             } else {
                 [self suspendAnalysis];
@@ -379,6 +398,8 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         [self.overlay clearBoardOverlay];
         CDConfig *cfg = [CDConfig sharedConfig];
         if (!cfg.enabled) {
+            [self.pollTimer invalidate];
+            self.pollTimer = nil;
             [self.overlay applyConfig:cfg];
         }
     });
@@ -669,8 +690,13 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
 - (void)triggerAnalysisForCurrentBoard {
     CDConfig *cfg = [CDConfig sharedConfig];
-    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load() ||
-        !_engineReady.load() || !self->_engine || !self->_engine->isInitialized()) return;
+    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load()) return;
+    if (!_engineReady.load() || !self->_engine || !self->_engine->isInitialized()) {
+        if (!_engineInitAttempted.load()) {
+            [self initializeEngineAsync];
+        }
+        return;
+    }
 
     uint64_t seq = ++_analysisSeq;
     ChessBoard boardSnap = _currentBoard;
@@ -812,11 +838,11 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         return;
     }
     _suspended.store(false);
-    if (!_engineReady.load()) {
-        _engineErrorShown.store(false);
-        [self initializeEngineAsync];
-    }
+    _engineErrorShown.store(false);
+    _engineInitAttempted.store(false);
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.overlay) [self attachOverlayWindow];
+        [self startHeartbeatTimer];
         [self performCaptureCycle];
     });
     dispatch_async(self.visionQueue, ^{

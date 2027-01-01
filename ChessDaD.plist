@@ -6,7 +6,7 @@
 	<dict>
 		<key>Bundles</key>
 		<array>
-			<string>com.chessairumble.app</string>
+			<string>com.doo2h.chessdad.disabled</string>
 		</array>
 	</dict>
 </dict>

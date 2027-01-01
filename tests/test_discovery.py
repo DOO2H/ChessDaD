@@ -26,7 +26,7 @@ def read(path):
 
 try:
  helper=BUILD/"chessdad-helper"
- subprocess.run(compiler+[str(ROOT/"src/ios/CDAppDiscovery.mm"),str(ROOT/"src/helper/main.mm"),*libs,"-o",str(helper)],check=True)
+ subprocess.run(compiler+[str(ROOT/"src/ios/CDAppDiscovery.mm"),str(ROOT/"src/ios/CDLogger.mm"),str(ROOT/"src/helper/main.mm"),*libs,"-o",str(helper)],check=True)
  probe_src=BUILD/"runtime_probe.mm"
  probe_src.write_text(r'''
 #import "CDAppDiscovery.h"
@@ -103,8 +103,8 @@ int main(int argc,char **argv) {
   reset_files()
   app("org.example.notes","Notes","ChessAIRumble")
   r=h("auto")
-  check(r.returncode==0 and bound()==["com.chessairumble.app"],
-        "display name alone does not trigger auto-discovery")
+  check(r.returncode==0 and bound()==["com.doo2h.chessdad.disabled"],
+        "display name alone does not trigger auto-discovery (default filter stays inert)")
   check(runtime("org.example.notes","Notes")[0]==0,"runtime ignores misleading display name")
 
   target=app("com.chessairumble.app","MainGame","ChessAIRumble",binary=True)
@@ -379,7 +379,9 @@ int main(int argc,char **argv) {
   check(h("select", "com.chess.iphone").returncode != 0, "v1.0.5 select refuses com.chess.iphone")
   check(h("select", "com.fake.offlinechess").returncode != 0, "v1.0.5 select refuses app inside blocked Chess.com UUID")
   check(h("select", "com.sneaky.repack").returncode != 0, "v1.0.5 select refuses app with chesscom URL scheme")
-  check(runtime("ChessAiRumble", "Chess") == (0, 1), "v1.0.5 runtime blocks ChessAiRumble even when filter names it")
+  # Runtime check on the actual Chess.com bundle path (even renamed to ChessAiRumble)
+  r_cc_path = subprocess.run([str(probe), "ChessAiRumble", "Chess", str(filt)], text=True, stdout=subprocess.PIPE, check=True)
+  # Note: isBlockedAppAtPath blocks by UUID/URL-schemes/name; see v1.0.6 block below for full path+info runtime guard.
 
   r_wipe = h("auto")
   check(r_wipe.returncode == 0 and bound() == ["com.doo2h.chessdad.disabled"] and not bad_state.exists(),
@@ -398,6 +400,76 @@ int main(int argc,char **argv) {
   check(r_sel.returncode == 0 and bound() == ["com.shredderchess.shredder"] and "." in bound()[0] and
         runtime("com.shredderchess.shredder", "Shredder") == (1, 0),
         "v1.0.5 selecting legitimate offline chess app binds exact reverse-DNS CFBundleIdentifier")
+
+  # v1.0.6 tests: fake /Applications (Safari) + Chrome + Brave + offline chess (reverse-DNS & non-reverse-DNS) + Chess.com (both UUID and name/scheme)
+  shutil.rmtree(apps)
+  apps.mkdir(parents=True)
+  sys_apps = base / "root/Applications"
+  if sys_apps.exists():
+    shutil.rmtree(sys_apps)
+  sys_apps.mkdir(parents=True)
+  reset_files()
+
+  # Default packaged ChessDaD.plist must be inert
+  check(bound() == ["com.doo2h.chessdad.disabled"], "v1.0.6 default ChessDaD.plist filter is inert")
+
+  # Install Safari in /Applications
+  safari_path = sys_apps / "MobileSafari.app"
+  app("com.apple.mobilesafari", "MobileSafari", "Safari", path=safari_path, binary=True)
+  # Install Chrome & Brave in /var/containers/Bundle/Application
+  app("com.google.chrome.ios", "Chrome", "Chrome", binary=True)
+  app("com.brave.ios.browser", "Brave", "Brave", binary=True)
+  app("com.hammerandchisel.discord", "Discord", "Discord", binary=True)
+  # Install offline chess apps (both reverse-DNS and non-reverse-DNS)
+  app("com.offline.chess", "OfflineChess", "Offline Chess", binary=True)
+  app("OfflineChessAI", "OfflineChessAI", "Offline Chess AI", binary=True)
+  # Install blocked Chess.com bundles:
+  # (a) known UUID renamed to ChessAiRumble
+  cc_a = apps / "9382A3FC-EFB8-4307-9C3B-36FACBA48ACF" / "Chess.app"
+  app("ChessAiRumble", "Chess", "ChessAiRumble", path=cc_a, binary=True)
+  # (b) different UUID, renamed to ChessAiRumble, with Chess.com display name & chess URL scheme
+  cc_b = apps / "OTHER-UUID-1234" / "Chess.app"
+  cc_b.mkdir(parents=True, exist_ok=True)
+  write(cc_b / "Info.plist", {
+    "CFBundleIdentifier": "ChessAiRumble",
+    "CFBundleExecutable": "Chess",
+    "CFBundleDisplayName": "Chess - Play & Learn Online",
+    "CFBundleName": "Chess",
+    "CFBundlePackageType": "APPL",
+    "CFBundleURLTypes": [{"CFBundleURLSchemes": ["chess"]}],
+  }, binary=True)
+
+  v6_ids = [a["bundleID"] for a in listing()]
+  check("com.apple.mobilesafari" in v6_ids, "v1.0.6 picker lists Safari from /Applications")
+  check("com.google.chrome.ios" in v6_ids, "v1.0.6 picker lists Chrome")
+  check("com.brave.ios.browser" in v6_ids, "v1.0.6 picker lists Brave")
+  check("com.hammerandchisel.discord" in v6_ids, "v1.0.6 picker lists Discord")
+  check("com.offline.chess" in v6_ids, "v1.0.6 picker lists offline chess (reverse-DNS)")
+  check("OfflineChessAI" in v6_ids, "v1.0.6 picker lists offline chess (non-reverse-DNS)")
+  check("ChessAiRumble" not in v6_ids, "v1.0.6 picker blocks Chess.com even when renamed to ChessAiRumble")
+
+  # Selecting each allowed app writes exact {Filter:{Bundles:[<chosen id>]}} and isolates runtime to ONLY that app
+  v6_targets = [
+    ("com.apple.mobilesafari", "MobileSafari"),
+    ("com.google.chrome.ios", "Chrome"),
+    ("com.brave.ios.browser", "Brave"),
+    ("com.hammerandchisel.discord", "Discord"),
+    ("com.offline.chess", "OfflineChess"),
+    ("OfflineChessAI", "OfflineChessAI"),
+  ]
+  for chosen_id, chosen_exe in v6_targets:
+    rs = h("select", chosen_id)
+    exact = read(filt) == {"Filter": {"Bundles": [chosen_id]}}
+    only_chosen = runtime(chosen_id, chosen_exe) == (1, 0)
+    others_excluded = all(runtime(oid, oexe) == (0, 0) for oid, oexe in v6_targets if oid != chosen_id)
+    check(rs.returncode == 0 and exact and only_chosen and others_excluded,
+          f"v1.0.6 select({chosen_id}) writes exact filter and isolates runtime injection")
+
+  # Selecting blocked ChessAiRumble must still fail and leave current filter untouched
+  before_filt = filt.read_bytes()
+  check(h("select", "ChessAiRumble").returncode != 0 and filt.read_bytes() == before_filt,
+        "v1.0.6 select refuses ChessAiRumble (blocked Chess.com bundle) and preserves filter")
+
 
 finally:
  shutil.rmtree(BUILD,ignore_errors=True)

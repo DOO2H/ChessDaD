@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <dlfcn.h>
+#include <objc/message.h>
 #include <vector>
 
 @protocol CDWorkspace <NSObject>
@@ -126,12 +127,13 @@
     NSString *path=app[@"iconPath"];
     if(path.length)image=[UIImage imageWithContentsOfFile:path];
     if(!image) {
-        SEL sel=NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:format:scale:");
-        if([UIImage respondsToSelector:sel]) {
-            UIImage *(*fn)(id,SEL,NSString *,NSInteger,CGFloat)=
-                (UIImage *(*)(id,SEL,NSString *,NSInteger,CGFloat))[UIImage methodForSelector:sel];
-            if(fn)image=fn([UIImage class],sel,app[@"bundleID"],0,UIScreen.mainScreen.scale);
-        }
+        @try {
+            SEL sel=NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:format:scale:");
+            if([UIImage respondsToSelector:sel]) {
+                image=((UIImage *(*)(id,SEL,NSString *,NSInteger,CGFloat))objc_msgSend)(
+                    [UIImage class],sel,app[@"bundleID"],0,UIScreen.mainScreen.scale);
+            }
+        } @catch(NSException *e) {(void)e;}
     }
     if(!image)image=[UIImage systemImageNamed:@"app.fill"];
     if(!image)return nil;
@@ -179,7 +181,7 @@
         if(indexPath.row>=(NSInteger)self.apps.count)return;
         NSDictionary *app=self.apps[indexPath.row];
         NSString *bid=app[@"bundleID"];
-        if(![CDAppDiscovery isValidReverseDNSBundleID:bid] ||
+        if(![CDAppDiscovery isValidBundleID:bid] ||
            [CDAppDiscovery isBlockedBundleID:bid executable:app[@"executable"]]) {
             [self alert:@"ChessDaD" message:@"هذا التطبيق محظور أو معرّفه غير صالح.\nThis application is blocked or has an invalid bundle ID."];
             [self readState];

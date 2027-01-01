@@ -1,8 +1,8 @@
 #import <UIKit/UIKit.h>
-#import <QuartzCore/QuartzCore.h>
 #import "CDScopeGuard.h"
 #import "CDController.h"
 #import "CDModelReader.h"
+#import "CDLogger.h"
 
 static BOOL gChessDaDAllowed = NO;
 
@@ -12,45 +12,46 @@ static BOOL gChessDaDAllowed = NO;
 
 - (void)sendEvent:(UIEvent *)event {
     %orig;
-    if (!gChessDaDAllowed || event.type != UIEventTypeTouches) return;
-    if ([NSStringFromClass([self class]) isEqualToString:@"CDOverlayWindow"]) return;
+    if (!gChessDaDAllowed || !event || event.type != UIEventTypeTouches) return;
+    @try {
+        if ([NSStringFromClass([self class]) isEqualToString:@"CDOverlayWindow"]) return;
 
-    for (UITouch *touch in [event allTouches]) {
-        CGPoint pt = [touch locationInView:self];
-        switch (touch.phase) {
-            case UITouchPhaseBegan:
-                [[CDController sharedController] handleTouchBeganAtPoint:pt];
-                break;
-            case UITouchPhaseMoved:
-                [[CDController sharedController] handleTouchMovedAtPoint:pt];
-                break;
-            case UITouchPhaseEnded:
-            case UITouchPhaseCancelled:
-                [[CDController sharedController] handleTouchEndedAtPoint:pt];
-                break;
-            default:
-                break;
+        for (UITouch *touch in [event allTouches]) {
+            CGPoint pt = [touch locationInView:self];
+            switch (touch.phase) {
+                case UITouchPhaseBegan:
+                    [[CDController sharedController] handleTouchBeganAtPoint:pt];
+                    break;
+                case UITouchPhaseMoved:
+                    [[CDController sharedController] handleTouchMovedAtPoint:pt];
+                    break;
+                case UITouchPhaseEnded:
+                case UITouchPhaseCancelled:
+                    [[CDController sharedController] handleTouchEndedAtPoint:pt];
+                    break;
+                default:
+                    break;
+            }
         }
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] sendEvent exception guarded: %@", e);
     }
 }
 
 - (void)makeKeyAndVisible {
     %orig;
     if (!gChessDaDAllowed) return;
-    if ([NSStringFromClass([self class]) isEqualToString:@"CDOverlayWindow"]) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [[CDController sharedController] startIfAllowed];
-    });
-}
-
-%end
-
-%hook CALayer
-
-- (void)setNeedsDisplay {
-    %orig;
-    if (gChessDaDAllowed) {
-        [[CDController sharedController] notifyLayerChanged];
+    @try {
+        if ([NSStringFromClass([self class]) isEqualToString:@"CDOverlayWindow"]) return;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            @try {
+                [[CDController sharedController] startIfAllowed];
+            } @catch (NSException *e) {
+                NSLog(@"[ChessDaD] startIfAllowed exception guarded: %@", e);
+            }
+        });
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] makeKeyAndVisible exception guarded: %@", e);
     }
 }
 
@@ -59,16 +60,32 @@ static BOOL gChessDaDAllowed = NO;
 %end
 
 %ctor {
-    // Hard-block known online chess apps & system processes even if filter plist is manually edited
-    if ([CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication]) {
-        gChessDaDAllowed = NO;
-        return;
-    }
-    gChessDaDAllowed = YES;
-    %init(ChessDaDHooks);
+    @autoreleasepool {
+        @try {
+            // Hard-block known online chess apps & non-target processes even if filter plist is manually edited
+            BOOL blocked = [CDScopeGuard isCurrentProcessBlocked];
+            BOOL isTarget = !blocked && [CDModelReader isTargetApplication];
+            if (blocked || !isTarget) {
+                gChessDaDAllowed = NO;
+                CDLog(@"CTOR", @"Gated OUT (blocked=%d target=%d bundle=%@)", blocked ? 1 : 0, isTarget ? 1 : 0, NSBundle.mainBundle.bundleIdentifier ?: @"nil");
+                return;
+            }
+            gChessDaDAllowed = YES;
+            CDLog(@"CTOR", @"Gated IN (bundle=%@ path=%@)", NSBundle.mainBundle.bundleIdentifier ?: @"nil", NSBundle.mainBundle.bundlePath ?: @"nil");
+            %init(ChessDaDHooks);
 
-    // Fallback attach in case keyWindow was already visible before ctor finished
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [[CDController sharedController] startIfAllowed];
-    });
+            // Fallback attach in case keyWindow was already visible before ctor finished
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                @try {
+                    [[CDController sharedController] startIfAllowed];
+                } @catch (NSException *e) {
+                    NSLog(@"[ChessDaD] ctor fallback startIfAllowed exception guarded: %@", e);
+                }
+            });
+        } @catch (NSException *e) {
+            gChessDaDAllowed = NO;
+            CDLog(@"ERROR", @"ctor exception guarded: %@", e);
+            NSLog(@"[ChessDaD] ctor exception guarded: %@", e);
+        }
+    }
 }

@@ -138,6 +138,42 @@ int main(int argc, char** argv) {
     }
 
     std::filesystem::remove_all("/tmp/chessdad_jbroot_test");
-    std::cout << "ALL " << passed << "/8 ENGINE ACTIVATION TESTS PASSED!\n";
+
+    // 9. Jetsam memory budget guard: tight memory (100 MB) -> graceful refuse (no Jetsam kill)
+    {
+        int safeH = 0, safeT = 0;
+        std::string err;
+        bool okMem = StockfishWrapper::checkMemoryBudget(94ULL * 1024 * 1024, 16, 2, 100ULL * 1024 * 1024, safeH, safeT, err);
+        assert(!okMem);
+        assert(!err.empty());
+        std::cout << "[PASS 9] Tight memory (100 MB) -> graceful refuse: " << err << "\n";
+        passed++;
+    }
+
+    // 10. Jetsam memory budget guard: moderate memory (150 MB) -> adapts to 1 thread & <=16 MB Hash
+    {
+        int safeH = 0, safeT = 0;
+        std::string err;
+        bool okMem = StockfishWrapper::checkMemoryBudget(94ULL * 1024 * 1024, 16, 2, 150ULL * 1024 * 1024, safeH, safeT, err);
+        assert(okMem);
+        assert(safeT == 1);
+        assert(safeH >= 4 && safeH <= 16);
+        std::cout << "[PASS 10] Moderate memory (150 MB) -> safeH=" << safeH << "MB safeT=" << safeT << "\n";
+        passed++;
+    }
+
+    // 11. Jetsam memory budget guard: ample memory (300 MB) -> 2 threads & 16 MB Hash
+    {
+        int safeH = 0, safeT = 0;
+        std::string err;
+        bool okMem = StockfishWrapper::checkMemoryBudget(94ULL * 1024 * 1024, 16, 2, 300ULL * 1024 * 1024, safeH, safeT, err);
+        assert(okMem);
+        assert(safeT == 2);
+        assert(safeH == 16);
+        std::cout << "[PASS 11] Ample memory (300 MB) -> safeH=" << safeH << "MB safeT=" << safeT << "\n";
+        passed++;
+    }
+
+    std::cout << "ALL " << passed << "/11 ENGINE ACTIVATION TESTS PASSED!\n";
     return 0;
 }

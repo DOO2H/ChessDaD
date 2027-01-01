@@ -18,6 +18,7 @@
 + (instancetype)discoveryWithJailbreakRoot:(NSString *)jbRoot applicationRoot:(NSString *)applicationRoot;
 - (BOOL)isAutomatic;
 
++ (BOOL)isValidBundleID:(NSString *)bundleID;
 + (BOOL)isValidReverseDNSBundleID:(NSString *)bundleID;
 + (BOOL)isBlockedBundleID:(NSString *)bundleID;
 + (BOOL)isBlockedBundleID:(NSString *)bundleID executable:(NSString *)executable;

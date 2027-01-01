@@ -1,3 +1,4 @@
+#import "CDAppProfile.h"
 #import "CDLogger.h"
 #include <fcntl.h>
 #include <unistd.h>
@@ -335,6 +336,14 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
     }
     [out appendString:@"\n"];
 
+    // 3b2. Adaptive strategy profiles
+    @try {
+        NSString *prof = [CDAppProfile reportWithJailbreakRoot:jbRoot];
+        if (prof.length) [out appendString:prof];
+    } @catch (NSException *e) {
+        [out appendFormat:@"--- Adaptive Strategy ---\n(error: %@)\n\n", e];
+    }
+
     // 3c. Discovered apps inventory (every app found, with hidden reason)
     @try {
 #ifdef __APPLE__
@@ -460,6 +469,15 @@ static NSString *CDReadSmall(NSString *path) {
         CDWriteSync(CDSafeModePath(nil, bundleID), [NSString stringWithFormat:@"%@\n", stage]);
         unlink(marker.fileSystemRepresentation);
         return stage;
+    } @catch (NSException *e) { (void)e; return nil; }
+}
++ (NSString *)consumeCrashMarkerForBundleID:(NSString *)bundleID {
+    @try {
+        NSString *marker = CDMarkerPath(nil, bundleID);
+        if (access(marker.fileSystemRepresentation, F_OK) != 0) return nil;
+        NSString *stage = CDReadSmall(marker);
+        unlink(marker.fileSystemRepresentation);
+        return stage.length ? stage : @"unknown";
     } @catch (NSException *e) { (void)e; return nil; }
 }
 + (BOOL)isSafeModeForBundleID:(NSString *)bundleID {

@@ -3,6 +3,8 @@
 #import "CDController.h"
 #import "CDModelReader.h"
 #import "CDLogger.h"
+#import "CDWebCapture.h"
+#import <objc/runtime.h>
 
 static BOOL gChessDaDAllowed = NO;
 
@@ -59,6 +61,22 @@ static BOOL gChessDaDAllowed = NO;
 
 %end
 
+
+// Record live WKWebView instances without walking the host view tree.
+static void CDInstallWebViewTracker(void) {
+    Class cls = objc_getClass("WKWebView");
+    if (!cls) return;
+    SEL sel = sel_registerName("didMoveToWindow");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP orig = method_getImplementation(m);
+    IMP repl = imp_implementationWithBlock(^(id webSelf) {
+        ((void (*)(id, SEL))orig)(webSelf, sel);
+        @try { [CDWebCapture noteWebView:(UIView *)webSelf]; } @catch (NSException *e) { (void)e; }
+    });
+    method_setImplementation(m, repl);
+}
+
 %ctor {
     @autoreleasepool {
         @try {
@@ -76,6 +94,7 @@ static BOOL gChessDaDAllowed = NO;
             [CDLogger installCrashHandlersWithJailbreakRoot:nil];
             CDLog(@"CTOR", @"Gated IN (bundle=%@ path=%@)", bid, NSBundle.mainBundle.bundlePath ?: @"nil");
             %init(ChessDaDHooks);
+            CDInstallWebViewTracker();
 
             // Fallback attach in case keyWindow was already visible before ctor finished
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

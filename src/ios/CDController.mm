@@ -6,6 +6,9 @@
 #import "CDBoardCapture.h"
 #import "CDOverlayWindow.h"
 #import "CDModelReader.h"
+#import "CDAppProfile.h"
+#import "CDWebCapture.h"
+#import "CDSafeSend.h"
 #import <Vision/Vision.h>
 
 #include "../core/CDChessEngineCore.hpp"
@@ -51,6 +54,10 @@ using namespace chessdad;
     NSTimeInterval                    _lastCaptureTime;
     std::atomic<bool>                 _safeMode;
     std::atomic<int>                  _pendingStages;
+    std::atomic<bool>                 _detached;
+    std::atomic<bool>                 _insistTap;
+    std::atomic<int>                  _strategy;
+    std::atomic<bool>                 _webCapturePending;
     RGBImage                          _lastOCRImage;
     MoveList                          _cachedOCR;
     NSTimeInterval                    _lastOCRTime;
@@ -64,6 +71,12 @@ using namespace chessdad;
 @property (nonatomic, assign) BOOL capturePending;
 @property (nonatomic, assign) NSTimeInterval lastLayerTriggerTime;
 @property (nonatomic, copy) NSString *engineErrorMessage;
+@property (nonatomic, copy) NSString *strategyBundleID;
+- (chessdad::Strategy)currentStrategy;
+- (void)detachBecauseBindingChanged:(NSString *)reason;
+- (void)noteCaptureFailure:(NSString *)kind;
+- (void)finishWebSnapshot:(UIImage *)image frame:(CGRect)frame screen:(CGRect)screen reason:(NSString *)reason guardBid:(NSString *)guardBid epoch:(uint64_t)epoch;
+- (void)continueAfterSnapshot:(RGBImage)snap viewBoardFrame:(CGRect)viewBoardFrame uiTexts:(NSMutableArray *)uiTexts model:(chessdad::ModelReadResult)model visionOnly:(BOOL)visionOnly guardBid:(NSString *)guardBid;
 @end
 
 namespace {
@@ -244,11 +257,24 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     if ([CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication]) return;
     self.started = YES;
     NSString *guardBid = NSBundle.mainBundle.bundleIdentifier ?: @"unknown";
-    NSString *crashedStage = [CDLogger evaluateCrashLoopForBundleID:guardBid];
-    if (crashedStage.length) {
-        CDLog(@"SAFE", @"SAFE MODE: previous crash at stage %@", crashedStage);
+    BOOL visionOnlyAtStart = [CDScopeGuard isVisionOnlyHost];
+    self.strategyBundleID = guardBid;
+    NSString *crashedStage = [CDLogger consumeCrashMarkerForBundleID:guardBid];
+    if (!crashedStage.length && [CDLogger isSafeModeForBundleID:guardBid]) {
+        // Upgrade from v1.0.8: a safe-mode file means the previous build disabled this app after a crash.
+        crashedStage = [CDLogger safeModeStageForBundleID:guardBid] ?: @"unknown";
     }
-    if ([CDLogger isSafeModeForBundleID:guardBid]) {
+    if (crashedStage.length) {
+        chessdad::Strategy healed = [CDAppProfile healCrashForBundleID:guardBid stage:crashedStage visionOnly:visionOnlyAtStart];
+        [CDLogger resetSafeModeForBundleID:guardBid];
+        if (healed == chessdad::Strategy::Disabled) {
+            CDLog(@"SAFE", @"AUTO-HEAL: %@ exhausted every strategy after crash at %@ — disabled", guardBid, crashedStage);
+        }
+    }
+    chessdad::Strategy chosen = [CDAppProfile strategyForBundleID:guardBid visionOnly:visionOnlyAtStart];
+    _strategy.store((int)chosen);
+    CDLog(@"HEAL", @"Strategy for %@: %s", guardBid, chessdad::strategyName(chosen));
+    if (chosen == chessdad::Strategy::Disabled) {
         _safeMode.store(true);
         CDLog(@"SAFE", @"SAFE MODE active for %@ (previous crash at stage %@) — capture/reflection disabled; reset from Settings > سجل التشخيص",
               guardBid, [CDLogger safeModeStageForBundleID:guardBid] ?: @"unknown");
@@ -415,6 +441,10 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     }
     [self.pollTimer invalidate];
     if (!_userActivatedCapture.load()) return;
+    if ((chessdad::Strategy)_strategy.load() == chessdad::Strategy::ManualTap) {
+        CDLog(@"HEAL", @"screen-only-manual: heartbeat timer not started; capture happens only on floating-button tap");
+        return;
+    }
     // Light 600ms poll once user activates capture via the floating button
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.60
                                                       target:self
@@ -605,21 +635,65 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     BOOL visionOnly = [CDScopeGuard isVisionOnlyHost];
     CDLogBreadcrumb(@"capture.scope.check");
     // Hard scope check: pause automatically if blocked or (for native apps) an in-app online/PvP screen is visible
-    if ([CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication] ||
-        (!visionOnly && [CDScopeGuard isOnlinePvPModeVisibleInWindow:host])) {
+    if ([CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication]) {
+        NSString *why = [CDScopeGuard isCurrentProcessBlocked] ? @"process blocked" : @"binding changed: this app is no longer the selected target";
+        CDLog(@"SKIP", @"capture.scope.check: %@", why);
+        CDLogBreadcrumb(@"capture.scope.detached");
+        [self detachBecauseBindingChanged:why];
+        return;
+    }
+    if (!visionOnly && [CDScopeGuard isOnlinePvPModeVisibleInWindow:host]) {
+        CDLog(@"SKIP", @"capture.scope.check: online/PvP screen visible — analysis suspended");
+        CDLogBreadcrumb(@"capture.scope.online");
         [self suspendAnalysis];
+        BOOL ar = cfg.language == 0;
+        [self.overlay showStatusToast:ar ? @"تم إيقاف التحليل: وضع لعب أونلاين" : @"Analysis paused: online play detected"];
         return;
     }
     _suspended.store(false);
     if(_visionBusy.exchange(true))return;
     NSString *guardBid = NSBundle.mainBundle.bundleIdentifier ?: @"unknown";
 
+    chessdad::Strategy strategy = (chessdad::Strategy)_strategy.load();
+    if (strategy == chessdad::Strategy::Disabled) {
+        _visionBusy.store(false);
+        return;
+    }
+    BOOL useReflection = (strategy == chessdad::Strategy::NativeReflection) && !visionOnly;
+    BOOL useWeb = (strategy == chessdad::Strategy::WebViewSnapshot);
+    if (strategy == chessdad::Strategy::ManualTap) {
+        useWeb = [CDAppProfile windowSnapshotCrashedForBundleID:guardBid] || visionOnly;
+        if (useWeb && [CDWebCapture trackedCount] == 0) useWeb = [CDAppProfile windowSnapshotCrashedForBundleID:guardBid];
+    }
+
     CGRect viewBoardFrame = CGRectZero;
-    if (!visionOnly) {
+    if (useReflection) {
         [CDLogger markStageInProgress:@"capture.view.frame" bundleID:guardBid];
         CDLogBreadcrumb(@"capture.view.frame.begin");
         viewBoardFrame = [CDBoardCapture findBoardFrameInViewHierarchy:host];
         CDLogBreadcrumb(@"capture.view.frame.end");
+    }
+
+    if (useWeb) {
+        if (_webCapturePending.exchange(true)) { _visionBusy.store(false); return; }
+        [CDLogger markStageInProgress:@"capture.snapshot.web" bundleID:guardBid];
+        CDLogBreadcrumb(@"capture.snapshot.web.begin");
+        NSString *why = nil;
+        uint64_t epochAtStart = _scopeEpoch.load();
+        BOOL started = [CDWebCapture snapshotVisibleWebView:^(UIImage *image, CGRect frame, CGRect screen, NSString *reason) {
+            [self finishWebSnapshot:image frame:frame screen:screen reason:reason guardBid:guardBid epoch:epochAtStart];
+        } reason:&why];
+        if (!started) {
+            _webCapturePending.store(false);
+            CDLogBreadcrumb(@"capture.snapshot.web.skip");
+            CDLog(@"SKIP", @"WKWebView snapshot not started: %@", why ?: @"unknown");
+            [CDLogger clearStageMarkerForBundleID:guardBid];
+            _visionBusy.store(false);
+            [self noteCaptureFailure:@"empty snapshot"];
+            BOOL ar = cfg.language == 0;
+            [self.overlay showStatusToast:ar ? @"لا توجد صفحة ويب قابلة للالتقاط في هذا التطبيق" : @"No capturable web view in this app"];
+        }
+        return;
     }
 
     [CDLogger markStageInProgress:@"capture.snapshot" bundleID:guardBid];
@@ -627,17 +701,26 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     RGBImage snap = [CDBoardCapture captureWindowRGB:host];
     CDLogBreadcrumb(snap.valid() ? @"capture.snapshot.ok" : @"capture.snapshot.empty");
     if (!snap.valid()) {
+        CDLog(@"SKIP", @"Window snapshot empty (strategy=%s)", chessdad::strategyName(strategy));
         [CDLogger clearStageMarkerForBundleID:guardBid];
         _visionBusy.store(false);
         ++_analysisSeq;
         _hasValidBoard.store(false);
         [self.overlay clearBoardOverlay];
+        [self noteCaptureFailure:@"empty snapshot"];
         return;
     }
 
-    NSMutableArray *uiTexts=[NSMutableArray array];
-    ModelReadResult model;
-    if (!visionOnly) {
+    [self continueAfterSnapshot:snap viewBoardFrame:viewBoardFrame uiTexts:[NSMutableArray array] model:chessdad::ModelReadResult() visionOnly:visionOnly guardBid:guardBid];
+}
+
+
+- (void)continueAfterSnapshot:(RGBImage)snap viewBoardFrame:(CGRect)viewBoardFrame uiTexts:(NSMutableArray *)uiTexts model:(chessdad::ModelReadResult)model visionOnly:(BOOL)visionOnly guardBid:(NSString *)guardBid {
+    CDConfig *cfg = [CDConfig sharedConfig];
+    chessdad::Strategy strategy = (chessdad::Strategy)_strategy.load();
+    BOOL useReflection = (strategy == chessdad::Strategy::NativeReflection) && !visionOnly;
+    CDLogBreadcrumb(@"capture.post.snapshot.begin");
+    if (useReflection) {
         // Native chess apps: guarded view collection + safe NSObject-checked model reading
         [CDLogger markStageInProgress:@"capture.view.collect" bundleID:guardBid];
         CDLogBreadcrumb(@"capture.view.collect.begin");
@@ -645,10 +728,11 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         NSMutableArray *views=[NSMutableArray array];
         NSMutableArray *roots=[NSMutableArray array];
         @try {
-            CDCollectController(host.rootViewController,controllers,0);
+            UIWindow *host = [CDBoardCapture findHostGameWindow];
+            if (host) CDCollectController(host.rootViewController,controllers,0);
             CDAddRoot(controllers,UIApplication.sharedApplication.delegate);
-            CDAddRoot(controllers,host.windowScene.delegate);
-            CDCollectView(host,host,views,uiTexts,0);
+            if (host) CDAddRoot(controllers,host.windowScene.delegate);
+            if (host) CDCollectView(host,host,views,uiTexts,0);
             [roots addObjectsFromArray:controllers];
             [roots addObjectsFromArray:views];
         } @catch (NSException *e) {
@@ -680,11 +764,21 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     input.whiteAtBottom=model.whiteAtBottom;
 
     NSString *diagnosticReport=nil;
-    if(cfg.diagnosticsEnabled) {
+    // discoveryReport enumerates every ObjC class. Never run it in vision-only hosts or outside
+    // the native-reflection strategy: in Chrome v1.0.8 it ran right after capture.snapshot.ok and crashed.
+    CDLogBreadcrumb(@"capture.post.snapshot");
+    if(cfg.diagnosticsEnabled && useReflection) {
         NSString *marker=[[CDPaths diagnosticsDir] stringByAppendingPathComponent:@".captured"];
         if(![NSFileManager.defaultManager fileExistsAtPath:marker] &&
-           _modelReader && [_modelReader respondsToSelector:@selector(discoveryReport)])
+           _modelReader && [_modelReader respondsToSelector:@selector(discoveryReport)]) {
+            CDLogBreadcrumb(@"capture.discovery.report.begin");
+            [CDLogger markStageInProgress:@"capture.discovery.report" bundleID:guardBid];
             diagnosticReport=[_modelReader discoveryReport];
+            CDLogBreadcrumb(@"capture.discovery.report.end");
+        }
+    } else if (cfg.diagnosticsEnabled) {
+        CDLogBreadcrumb(@"capture.discovery.report.skipped");
+        CDLog(@"SKIP", @"discoveryReport skipped (strategy=%s visionOnly=%d)", chessdad::strategyName(strategy), visionOnly ? 1 : 0);
     }
     uint64_t epoch=_scopeEpoch.load();
     _pendingStages.store(1);
@@ -744,6 +838,10 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         CDLogBreadcrumb(@"capture.vision.detect.begin");
         TrackerResult result=self->_tracker.process(snap,hint,combined,force);
         CDLogBreadcrumb(result.accepted ? @"capture.vision.detect.board" : @"capture.vision.detect.none");
+        if (result.accepted) [CDAppProfile noteSuccessForBundleID:guardBid];
+        else {
+            dispatch_async(dispatch_get_main_queue(), ^{ [self noteCaptureFailure:@"no board"]; });
+        }
 
         if(result.recalibrated)[self saveCalibration];
         if(diagnosticReport)[self writeDiagnostics:diagnosticReport image:snap rect:result.rect
@@ -776,6 +874,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         BoardRect rect=result.rect;
         BOOL white=result.whiteAtBottom;
         self->_pendingStages.fetch_add(1);
+        CDLogBreadcrumb(@"capture.result.dispatch");
         dispatch_async(dispatch_get_main_queue(), ^{
             [CDLogger markStageInProgress:@"capture.overlay.draw" bundleID:guardBid];
             CDLogBreadcrumb(@"capture.overlay.draw.begin");
@@ -965,6 +1064,81 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     });
 }
 
+
+- (chessdad::Strategy)currentStrategy {
+    return (chessdad::Strategy)_strategy.load();
+}
+
+- (void)detachBecauseBindingChanged:(NSString *)reason {
+    if (_detached.exchange(true)) return;
+    CDLog(@"SKIP", @"Detaching from %@: %@", NSBundle.mainBundle.bundleIdentifier ?: @"?", reason ?: @"binding changed");
+    _userActivatedCapture.store(false);
+    [self.pollTimer invalidate];
+    self.pollTimer = nil;
+    [self suspendAnalysis];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL ar = ([CDConfig sharedConfig].language == 0);
+        [self.overlay showStatusToast:ar ? @"تم تغيير التطبيق المحدد — توقف ChessDaD في هذا التطبيق" : @"Selected app changed — ChessDaD stopped in this app"];
+        self.overlay.hidden = YES;
+        [self.overlay clearBoardOverlay];
+    });
+}
+
+- (void)noteCaptureFailure:(NSString *)kind {
+    NSString *bid = self.strategyBundleID ?: (NSBundle.mainBundle.bundleIdentifier ?: @"unknown");
+    BOOL insisted = _insistTap.exchange(false);
+    BOOL visionOnly = [CDScopeGuard isVisionOnlyHost];
+    if ([CDAppProfile noteFailureForBundleID:bid kind:kind insisted:insisted visionOnly:visionOnly]) {
+        chessdad::Strategy s = [CDAppProfile strategyForBundleID:bid visionOnly:visionOnly];
+        _strategy.store((int)s);
+        if (s == chessdad::Strategy::Disabled) {
+            _safeMode.store(true);
+            [self.pollTimer invalidate];
+            self.pollTimer = nil;
+        } else if (s == chessdad::Strategy::ManualTap) {
+            [self.pollTimer invalidate];
+            self.pollTimer = nil;
+        }
+        BOOL ar = ([CDConfig sharedConfig].language == 0);
+        NSString *name = [NSString stringWithUTF8String:chessdad::strategyName(s)];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.overlay showStatusToast:ar
+                ? [NSString stringWithFormat:@"إصلاح تلقائي: تم التحويل إلى %@", name]
+                : [NSString stringWithFormat:@"Auto-heal: switched to %@", name]];
+        });
+    }
+}
+
+- (void)finishWebSnapshot:(UIImage *)image frame:(CGRect)frame screen:(CGRect)screen reason:(NSString *)reason guardBid:(NSString *)guardBid epoch:(uint64_t)epoch {
+    _webCapturePending.store(false);
+    if (_detached.load() || _scopeEpoch.load() != epoch) {
+        _visionBusy.store(false);
+        [CDLogger clearStageMarkerForBundleID:guardBid];
+        return;
+    }
+    if (!image) {
+        CDLogBreadcrumb(@"capture.snapshot.web.empty");
+        CDLog(@"SKIP", @"WKWebView snapshot failed: %@", reason ?: @"unknown");
+        [CDLogger clearStageMarkerForBundleID:guardBid];
+        _visionBusy.store(false);
+        [self noteCaptureFailure:@"empty snapshot"];
+        return;
+    }
+    CDLogBreadcrumb(@"capture.snapshot.web.ok");
+    RGBImage snap = [CDWebCapture screenImageFromWebSnapshot:image frame:frame screen:screen];
+    if (!snap.valid()) {
+        CDLogBreadcrumb(@"capture.snapshot.web.empty");
+        [CDLogger clearStageMarkerForBundleID:guardBid];
+        _visionBusy.store(false);
+        [self noteCaptureFailure:@"empty snapshot"];
+        return;
+    }
+    CDLogBreadcrumb(@"capture.snapshot.ok");
+    NSMutableArray *uiTexts = [NSMutableArray array];
+    chessdad::ModelReadResult model;
+    [self continueAfterSnapshot:snap viewBoardFrame:CGRectZero uiTexts:uiTexts model:model visionOnly:YES guardBid:guardBid];
+}
+
 #pragma mark - CDOverlayActionDelegate
 
 - (void)overlayDidTapFloatingButton {
@@ -974,6 +1148,19 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         [self.overlay showStatusToast:ar
             ? [NSString stringWithFormat:@"وضع الأمان: كراش سابق عند %@. أعد الضبط من الإعدادات", stage]
             : [NSString stringWithFormat:@"Safe mode: previous crash at %@. Reset from Settings", stage]];
+        return;
+    }
+    if (_detached.load()) {
+        BOOL ar = ([CDConfig sharedConfig].language == 0);
+        [self.overlay showStatusToast:ar ? @"ChessDaD غير مرتبط بهذا التطبيق الآن" : @"ChessDaD is not bound to this app now"];
+        return;
+    }
+    if (_userActivatedCapture.load()) {
+        _insistTap.store(true);
+        if ((chessdad::Strategy)_strategy.load() == chessdad::Strategy::ManualTap) {
+            CDLogBreadcrumb(@"user.manual.capture");
+            dispatch_async(dispatch_get_main_queue(), ^{ [self performCaptureCycle]; });
+        }
         return;
     }
     if (!_userActivatedCapture.exchange(true)) {

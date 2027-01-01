@@ -1,3 +1,4 @@
+#import "../src/ios/CDAppProfile.h"
 #import "CDLogViewController.h"
 #import "../src/ios/CDLogger.h"
 
@@ -18,7 +19,7 @@
     UIButton *exportBtn = [self makeActionButton:@"تصدير • Export" color:[UIColor systemGreenColor] action:@selector(exportTapped)];
     UIButton *refreshBtn = [self makeActionButton:@"تحديث" color:[UIColor systemGrayColor] action:@selector(refreshReport)];
     UIButton *clearBtn = [self makeActionButton:@"مسح" color:[UIColor systemRedColor] action:@selector(clearTapped)];
-    UIButton *safeBtn = [self makeActionButton:@"إعادة ضبط وضع الأمان • Reset safe mode" color:[UIColor systemOrangeColor] action:@selector(resetSafeModeTapped)];
+    UIButton *safeBtn = [self makeActionButton:@"إعادة ضبط الاستراتيجيات ووضع الأمان • Reset strategies" color:[UIColor systemOrangeColor] action:@selector(resetSafeModeTapped)];
 
     UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[copyBtn, exportBtn, refreshBtn, clearBtn]];
     safeBtn.translatesAutoresizingMaskIntoConstraints = NO;
@@ -109,6 +110,7 @@
 
 - (void)resetSafeModeTapped {
     [CDLogger resetAllSafeModesWithJailbreakRoot:nil];
+    [CDAppProfile resetProfilesWithJailbreakRoot:nil];
     [self refreshReport];
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"وضع الأمان • Safe mode"
                                                                 message:@"تمت إعادة ضبط وضع الأمان لكل التطبيقات. أغلق التطبيق المستهدف وافتحه من جديد.\nSafe mode reset for all apps. Close and reopen the target app."

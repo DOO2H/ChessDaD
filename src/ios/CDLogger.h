@@ -19,6 +19,9 @@
 + (void)markStageInProgress:(NSString *)stage bundleID:(NSString *)bundleID;
 + (void)clearStageMarkerForBundleID:(NSString *)bundleID;
 + (NSString *)evaluateCrashLoopForBundleID:(NSString *)bundleID;
+// Returns the stage left in the in-progress marker (previous process died inside it) and removes the marker.
+// Does NOT write a safe-mode file: v1.0.9 hands the stage to the adaptive strategy ladder instead.
++ (NSString *)consumeCrashMarkerForBundleID:(NSString *)bundleID;
 + (BOOL)isSafeModeForBundleID:(NSString *)bundleID;
 + (NSString *)safeModeStageForBundleID:(NSString *)bundleID;
 + (void)resetSafeModeForBundleID:(NSString *)bundleID;

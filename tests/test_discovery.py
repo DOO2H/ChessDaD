@@ -26,7 +26,7 @@ def read(path):
 
 try:
  helper=BUILD/"chessdad-helper"
- subprocess.run(compiler+[str(ROOT/"src/ios/CDAppDiscovery.mm"),str(ROOT/"src/ios/CDLogger.mm"),str(ROOT/"src/helper/main.mm"),*libs,"-o",str(helper)],check=True)
+ subprocess.run(compiler+[str(ROOT/"src/ios/CDAppDiscovery.mm"),str(ROOT/"src/ios/CDLogger.mm"),str(ROOT/"src/ios/CDAppProfile.mm"),str(ROOT/"src/helper/main.mm"),*libs,"-o",str(helper)],check=True)
  probe_src=BUILD/"runtime_probe.mm"
  probe_src.write_text(r'''
 #import "CDAppDiscovery.h"

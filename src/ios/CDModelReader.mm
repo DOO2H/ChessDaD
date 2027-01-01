@@ -114,14 +114,18 @@ struct Field {
     bool property=false;
 };
 
-std::vector<Class> allClasses() {
+std::vector<__unsafe_unretained Class> allClasses() {
 #ifdef __APPLE__
     unsigned int count=0;
     Class *list=objc_copyClassList(&count);
-    std::vector<Class> classes;
+    // Store raw pointers, not Class: in ObjC++ ARC, std::vector<Class> is a vector of
+    // __strong Class, so push_back emits objc_retain, which sends -retain. In Chrome v1.0.8
+    // that retain was forwarded to Chrome's forwarding handler and crashed (SIGSEGV)
+    // right after capture.snapshot.ok, inside discoveryReport.
+    std::vector<__unsafe_unretained Class> classes;
     if(list) {
-        classes.reserve(count);
-        for(unsigned int i=0;i<count;++i)classes.push_back(list[i]);
+        classes.resize(count);
+        if(count) memcpy((void *)classes.data(), list, sizeof(Class) * count);
         free(list);
     }
     return classes;
@@ -488,7 +492,7 @@ static NSArray<NSString *> *_discoveredList;
     _lastDiscovery=now;
     _classes.clear();
     NSMutableArray<NSString *> *report=[NSMutableArray array];
-    for(Class c:allClasses()) {
+    for(__unsafe_unretained Class c:allClasses()) {
         if(!c)continue;
         std::string name=str(class_getName(c));
         if(!relevant(name)||ownClass(c)||unsafeReflectClass(c))continue;
@@ -521,7 +525,7 @@ static NSArray<NSString *> *_discoveredList;
     // Record names of other application classes too, in case the board uses an unexpected name.
     [s appendString:@"\nOther application classes:\n"];
     NSMutableArray *others=[NSMutableArray array];
-    for(Class c:allClasses()) {
+    for(__unsafe_unretained Class c:allClasses()) {
         if(c&&appClass(c)&&!relevant(str(class_getName(c)))) {
             NSString *n=[NSString stringWithUTF8String:class_getName(c)];
             if(n)[others addObject:n];

@@ -104,6 +104,12 @@ struct StockfishWrapper::Impl {
     bool                               networkVerified = false;
     int                                maxSafeHashMB = 16;
     int                                maxSafeThreads = 2;
+    int                                appliedThreads = -1;
+    int                                appliedHashMB = -1;
+    int                                appliedMultiPV = -1;
+    int                                appliedLimitStrength = -1;
+    int                                appliedElo = -1;
+    int                                appliedSkill = -1;
     std::string                        nnuePath;
     std::string                        lastError;
 
@@ -174,8 +180,18 @@ bool StockfishWrapper::initialize(const std::string& nnuePath) {
         impl_->lastError = err;
         return false;
     }
-    impl_->maxSafeHashMB = safeHash;
-    impl_->maxSafeThreads = safeThreads;
+    // Allow user hash up to available headroom (max 64MB) while starting Jetsam-safe at safeHash.
+    if (availBytes == 0) {
+        impl_->maxSafeHashMB = 64;
+        impl_->maxSafeThreads = 3;
+    } else {
+        constexpr uint64_t kMB = 1024ULL * 1024ULL;
+        uint64_t headroom = nnueBytes + 28ULL * kMB;
+        int maxH = (availBytes > headroom) ? static_cast<int>((availBytes - headroom) / kMB) : safeHash;
+        if (availBytes < nnueBytes + 110ULL * kMB) maxH = std::min(maxH, 16);
+        impl_->maxSafeHashMB = std::clamp(maxH, safeHash, 64);
+        impl_->maxSafeThreads = safeThreads;
+    }
 
     ensureSFGlobals();
 
@@ -194,6 +210,12 @@ bool StockfishWrapper::initialize(const std::string& nnuePath) {
         impl_->setOption("Threads", std::to_string(safeThreads));
         impl_->setOption("Hash", std::to_string(safeHash));
         impl_->setOption("MultiPV", "3");
+        impl_->appliedThreads = safeThreads;
+        impl_->appliedHashMB  = safeHash;
+        impl_->appliedMultiPV = 3;
+        impl_->appliedLimitStrength = 0;
+        impl_->appliedElo = -1;
+        impl_->appliedSkill = 20;
 
         impl_->networkVerified = true;
         impl_->initialized = true;
@@ -231,20 +253,42 @@ void StockfishWrapper::applyConfig(const EngineConfig& cfg) {
     std::lock_guard<std::mutex> lock(impl_->mtx);
     if (!impl_->engine) return;
 
-    int threads = std::clamp(cfg.threads, 1, 4);
-    int hash    = std::clamp(cfg.hashMB, 16, 256);
+    int maxT    = std::clamp(impl_->maxSafeThreads, 1, 4);
+    int maxH    = std::clamp(impl_->maxSafeHashMB, 4, 64);
+    int threads = std::clamp(cfg.threads, 1, maxT);
+    int hash    = std::clamp(cfg.hashMB, 4, maxH);
     int mpv     = std::clamp(cfg.multiPV, 1, 5);
     int elo     = std::clamp(cfg.elo, 1320, 3190);
     int skill   = std::clamp(cfg.skillLevel, 0, 20);
+    int lim     = cfg.limitStrength ? 1 : 0;
 
-    impl_->setOption("Threads", std::to_string(threads));
-    impl_->setOption("Hash", std::to_string(hash));
-    impl_->setOption("MultiPV", std::to_string(mpv));
-    impl_->setOption("UCI_LimitStrength", cfg.limitStrength ? "true" : "false");
+    // Avoid reallocating Hash / restarting Threads unless the value actually changed
+    if (impl_->appliedThreads != threads) {
+        impl_->setOption("Threads", std::to_string(threads));
+        impl_->appliedThreads = threads;
+    }
+    if (impl_->appliedHashMB != hash) {
+        impl_->setOption("Hash", std::to_string(hash));
+        impl_->appliedHashMB = hash;
+    }
+    if (impl_->appliedMultiPV != mpv) {
+        impl_->setOption("MultiPV", std::to_string(mpv));
+        impl_->appliedMultiPV = mpv;
+    }
+    if (impl_->appliedLimitStrength != lim) {
+        impl_->setOption("UCI_LimitStrength", cfg.limitStrength ? "true" : "false");
+        impl_->appliedLimitStrength = lim;
+    }
     if (cfg.limitStrength) {
-        impl_->setOption("UCI_Elo", std::to_string(elo));
+        if (impl_->appliedElo != elo) {
+            impl_->setOption("UCI_Elo", std::to_string(elo));
+            impl_->appliedElo = elo;
+        }
     } else {
-        impl_->setOption("Skill Level", std::to_string(skill));
+        if (impl_->appliedSkill != skill) {
+            impl_->setOption("Skill Level", std::to_string(skill));
+            impl_->appliedSkill = skill;
+        }
     }
     impl_->lastCfg = cfg;
 }
@@ -287,6 +331,9 @@ AnalysisResult StockfishWrapper::analyzePosition(const std::string& fen,
         std::mutex cbMtx;
         std::map<int, PVLine> pvMap;
         int maxDepthSeen = 0;
+        const int targetMultiPV = std::clamp(cfg.multiPV, 1, 5);
+        auto lastEmitTime = std::chrono::steady_clock::time_point::min();
+        int lastEmitDepth = 0;
 
         impl_->engine->set_on_update_full([&](const Stockfish::Engine::InfoFull& info) {
             PVLine line;
@@ -298,16 +345,33 @@ AnalysisResult StockfishWrapper::analyzePosition(const std::string& fen,
             std::string mv;
             while (pvs >> mv) line.uciMoves.push_back(mv);
 
-            std::lock_guard<std::mutex> lk(cbMtx);
-            pvMap[line.multipv] = line;
-            if (info.depth > maxDepthSeen) maxDepthSeen = info.depth;
+            AnalysisResult snap;
+            bool shouldEmit = false;
+            {
+                std::lock_guard<std::mutex> lk(cbMtx);
+                pvMap[line.multipv] = line;
+                if (info.depth > maxDepthSeen) maxDepthSeen = info.depth;
 
-            if (onProgressiveUpdate && info.depth >= 8) {
-                AnalysisResult snap;
-                snap.fen = fen;
-                snap.depth = maxDepthSeen;
-                for (const auto& [k, v] : pvMap) snap.lines.push_back(v);
-                if (!snap.lines.empty()) snap.bestMoveUCI = snap.lines[0].bestMove();
+                // Calm, flicker-free progressive updates: wait for depth >= 10, full MultiPV batch, and >= 240ms spacing.
+                if (onProgressiveUpdate && info.depth >= 10 && !pvMap.empty()) {
+                    auto now = std::chrono::steady_clock::now();
+                    bool fullBatch = ((int)pvMap.size() >= targetMultiPV && line.multipv == targetMultiPV);
+                    bool firstReady = (lastEmitDepth == 0 && (fullBatch || targetMultiPV == 1));
+                    auto msSinceLast = (lastEmitTime == std::chrono::steady_clock::time_point::min())
+                        ? 1000LL
+                        : std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEmitTime).count();
+                    if (firstReady || (fullBatch && info.depth > lastEmitDepth && msSinceLast >= 240)) {
+                        snap.fen = fen;
+                        snap.depth = maxDepthSeen;
+                        for (const auto& [k, v] : pvMap) snap.lines.push_back(v);
+                        if (!snap.lines.empty()) snap.bestMoveUCI = snap.lines[0].bestMove();
+                        lastEmitTime = now;
+                        lastEmitDepth = info.depth;
+                        shouldEmit = true;
+                    }
+                }
+            }
+            if (shouldEmit) {
                 onProgressiveUpdate(snap);
             }
         });
@@ -326,6 +390,9 @@ AnalysisResult StockfishWrapper::analyzePosition(const std::string& fen,
 
         impl_->engine->go(limits);
         impl_->engine->wait_for_search_finished();
+        // Detach stack-capturing callbacks immediately to prevent dangling references
+        impl_->engine->set_on_update_full([](const auto&) {});
+        impl_->engine->set_on_bestmove([](std::string_view, std::string_view) {});
 
         auto t1 = std::chrono::steady_clock::now();
         result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
@@ -360,6 +427,9 @@ std::optional<PVLine> StockfishWrapper::evaluateCandidateMove(const std::string&
         impl_->setOption("MultiPV", "1");
         impl_->setOption("UCI_LimitStrength", "false");
         impl_->setOption("Skill Level", "20");
+        impl_->appliedMultiPV = 1;
+        impl_->appliedLimitStrength = 0;
+        impl_->appliedSkill = 20;
 
         auto err = impl_->engine->set_position(fen, {});
         if (err.has_value()) return std::nullopt;
@@ -386,6 +456,8 @@ std::optional<PVLine> StockfishWrapper::evaluateCandidateMove(const std::string&
 
         impl_->engine->go(limits);
         impl_->engine->wait_for_search_finished();
+        impl_->engine->set_on_update_full([](const auto&) {});
+        impl_->engine->set_on_bestmove([](std::string_view, std::string_view) {});
 
         return out;
     } catch (...) {

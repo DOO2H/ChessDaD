@@ -81,7 +81,7 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
         // v1.0.10: the v1.0.9 demotions (Chrome ended at disabled) were caused by a vision stack
         // overflow, not by the capture strategy. Reset every profile once so each app starts
         // again from its default strategy (window-snapshot for browsers).
-        if ([[m objectForKey:@"schema"] intValue] < 1011) {
+        if ([[m objectForKey:@"schema"] intValue] < 1012) {
             NSString *prev = [m objectForKey:@"strategy"] ?: @"?";
             Strategy def = defaultStrategy(visionOnly);
             [m setObject:prev forKey:@"schema-prev"];
@@ -90,10 +90,10 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
             [m setObject:@0 forKey:@"insistStreak"];
             [m setObject:[NSNumber numberWithBool:NO] forKey:@"windowSnapshotCrashed"];
             [m setObject:[NSNumber numberWithBool:NO] forKey:@"webSnapshotCrashed"];
-            [m setObject:@1011 forKey:@"schema"];
-            CDAddHistory(m, [NSString stringWithFormat:@"UPGRADE 1.0.11: reset strategy %@ -> %s (unrestricted profile recovery)", prev, strategyName(def)]);
+            [m setObject:@1012 forKey:@"schema"];
+            CDAddHistory(m, [NSString stringWithFormat:@"UPGRADE 1.0.12: reset strategy %@ -> %s (unrestricted profile recovery)", prev, strategyName(def)]);
             CDSaveProfile(jbRoot, bundleID, m);
-            CDLog(@"HEAL", @"UPGRADE 1.0.11: %@ strategy reset %@ -> %s", bundleID, prev, strategyName(def));
+            CDLog(@"HEAL", @"UPGRADE 1.0.12: %@ strategy reset %@ -> %s", bundleID, prev, strategyName(def));
             [CDLogger resetSafeModeForBundleID:bundleID];
         }
         Strategy s = CDCurrent(m, visionOnly);

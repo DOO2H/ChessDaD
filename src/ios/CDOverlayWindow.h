@@ -27,6 +27,7 @@ NS_ASSUME_NONNULL_BEGIN
            explanation:(const chessdad::MoveExplanation &)explanation
                 config:(CDConfig *)config;
 
+- (void)showWaitingForTurn:(BOOL)whiteToMove config:(CDConfig *)config;
 - (void)showBlunderWarning:(const chessdad::BlunderWarning &)warning config:(CDConfig *)config;
 - (void)hideBlunderWarning;
 - (void)showStatusToast:(NSString *)message;

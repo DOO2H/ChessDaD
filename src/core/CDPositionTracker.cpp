@@ -6,7 +6,9 @@
 namespace chessdad {
 namespace {
 bool sameRect(const BoardRect& a,const BoardRect& b) {
-    return a.x==b.x&&a.y==b.y&&a.size==b.size;
+    if (!a.valid() && !b.valid()) return true;
+    if (!a.valid() || !b.valid()) return false;
+    return std::abs(a.x - b.x) <= 4 && std::abs(a.y - b.y) <= 4 && std::abs(a.size - b.size) <= 4;
 }
 uint8_t possibleCastling(const std::array<Piece,64>& s) {
     uint8_t c=CR_None;
@@ -16,7 +18,7 @@ uint8_t possibleCastling(const std::array<Piece,64>& s) {
     }
     if(s[60]==Piece::BK) {
         if(s[63]==Piece::BR)c|=CR_BK;
-        if(s[56]==Piece::BR)c|=CR_WQ;
+        if(s[56]==Piece::BR)c|=CR_BQ;
     }
     return c;
 }
@@ -135,7 +137,13 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
         return refuse("board not detected");
     }
     bool geometryChanged=!sameRect(rect,lastRect);
-    lastRect=rect;
+    if (!geometryChanged && lastRect.valid()) {
+        // Lock to stable rect to prevent 1-4px detection jitter from flickering arrows/overlay
+        rect = lastRect;
+        out.rect = lastRect;
+    } else {
+        lastRect = rect;
+    }
 
     bool oldOrientation=calibration.whiteAtBottom;
     RecognitionOutput rec;

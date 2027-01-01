@@ -45,6 +45,7 @@ static NSString *const kCDLocalDefaultsKey = @"com.doo2h.chessdad.localPrefs";
     self.blunderSensitivity   = CDBlunderSensitivityNormal;
     self.arrowStyle           = CDArrowStyleClassic;
     self.theme                = CDThemeStyleMidnight;
+    self.hintSide             = CDHintSideBoth;
     self.panelPosition        = 0;
     self.whiteAtBottom        = YES;
     self.diagnosticsEnabled   = NO;
@@ -137,6 +138,7 @@ static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
     if (d[@"blunderSensitivity"])   self.blunderSensitivity   = (CDBlunderSensitivity)[d[@"blunderSensitivity"] integerValue];
     if (d[@"arrowStyle"])           self.arrowStyle           = (CDArrowStyle)[d[@"arrowStyle"] integerValue];
     if (d[@"theme"])                self.theme                = (CDThemeStyle)[d[@"theme"] integerValue];
+    if (d[@"hintSide"])             self.hintSide             = (CDHintSide)[d[@"hintSide"] integerValue];
     if (d[@"panelPosition"])        self.panelPosition        = [d[@"panelPosition"] integerValue];
     if (d[@"diagnosticsEnabled"])   self.diagnosticsEnabled   = [d[@"diagnosticsEnabled"] boolValue];
     if (d[@"whiteAtBottom"])        self.whiteAtBottom        = [d[@"whiteAtBottom"] boolValue];
@@ -164,6 +166,7 @@ static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
         @"blunderSensitivity": @(self.blunderSensitivity),
         @"arrowStyle": @(self.arrowStyle),
         @"theme": @(self.theme),
+        @"hintSide": @(self.hintSide),
         @"panelPosition": @(self.panelPosition),
         @"whiteAtBottom": @(self.whiteAtBottom),
         @"diagnosticsEnabled": @(self.diagnosticsEnabled),
@@ -220,7 +223,7 @@ static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
             break;
     }
     cfg.threads = (int)MAX(1, MIN(3, self.threads));
-    cfg.hashMB  = (int)MAX(16, MIN(128, self.hashMB));
+    cfg.hashMB  = (int)MAX(16, MIN(64, self.hashMB));
     cfg.multiPV = (int)MAX(1, MIN(3, self.multiPV));
     if (!cfg.limitStrength) {
         cfg.skillLevel = (int)MAX(0, MIN(20, self.skillLevel));

@@ -144,7 +144,7 @@
 			<key>cell</key>
 			<string>PSLinkListCell</string>
 			<key>default</key>
-			<integer>64</integer>
+			<integer>16</integer>
 			<key>detail</key>
 			<string>PSListItemsController</string>
 			<key>key</key>
@@ -153,15 +153,15 @@
 			<string>الذاكرة • Hash Size</string>
 			<key>validTitles</key>
 			<array>
+				<string>16 MB (Jetsam Safe — Recommended)</string>
 				<string>32 MB</string>
-				<string>64 MB (Recommended)</string>
-				<string>128 MB</string>
+				<string>64 MB (Max)</string>
 			</array>
 			<key>validValues</key>
 			<array>
+				<integer>16</integer>
 				<integer>32</integer>
 				<integer>64</integer>
-				<integer>128</integer>
 			</array>
 		</dict>
 		<dict>
@@ -193,6 +193,32 @@
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>الواجهة والتحذيرات • Overlay &amp; Warnings</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>0</integer>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>hintSide</string>
+			<key>label</key>
+			<string>جهة التلميحات • Hint Side</string>
+			<key>validTitles</key>
+			<array>
+				<string>كلا الطرفين • Both Sides</string>
+				<string>جهتي فقط • My Side Only</string>
+				<string>الأبيض فقط • White Only</string>
+				<string>الأسود فقط • Black Only</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+				<integer>3</integer>
+			</array>
 		</dict>
 		<dict>
 			<key>cell</key>

@@ -59,6 +59,7 @@ using namespace chessdad;
     std::atomic<bool>                 _insistTap;
     std::atomic<int>                  _strategy;
     std::atomic<bool>                 _webCapturePending;
+    std::atomic<int>                  _missedBoardFrames;
     RGBImage                          _lastOCRImage;
     MoveList                          _cachedOCR;
     NSTimeInterval                    _lastOCRTime;
@@ -248,6 +249,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         _lastCaptureTime = 0;
         _safeMode.store(false);
         _pendingStages.store(0);
+        _missedBoardFrames.store(0);
         _modelReader = [[CDModelReader alloc] init];
     }
     return self;
@@ -657,12 +659,18 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         if (!started) {
             _webCapturePending.store(false);
             CDLogBreadcrumb(@"capture.snapshot.web.skip");
-            CDLog(@"SKIP", @"WKWebView snapshot not started: %@", why ?: @"unknown");
+            CDLog(@"SKIP", @"WKWebView snapshot not started (%@) — trying silent window fallback", why ?: @"unknown");
+            if (![CDAppProfile windowSnapshotCrashedForBundleID:guardBid]) {
+                [CDLogger markStageInProgress:@"capture.snapshot" bundleID:guardBid];
+                RGBImage fallbackSnap = [CDBoardCapture captureWindowRGB:host];
+                if (fallbackSnap.valid()) {
+                    [self continueAfterSnapshot:fallbackSnap viewBoardFrame:viewBoardFrame uiTexts:[NSMutableArray array] model:chessdad::ModelReadResult() visionOnly:visionOnly guardBid:guardBid];
+                    return;
+                }
+            }
             [CDLogger clearStageMarkerForBundleID:guardBid];
             _visionBusy.store(false);
             [self noteCaptureFailure:@"empty snapshot"];
-            BOOL ar = cfg.language == 0;
-            [self.overlay showStatusToast:ar ? @"لا توجد صفحة ويب قابلة للالتقاط في هذا التطبيق" : @"No capturable web view in this app"];
         }
         return;
     }
@@ -809,9 +817,9 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         CDLogBreadcrumb(@"capture.vision.detect.begin");
         TrackerResult result=self->_tracker.process(snap,hint,combined,force);
         CDLogBreadcrumb(result.accepted ? @"capture.vision.detect.board" : @"capture.vision.detect.none");
-        if (result.accepted) [CDAppProfile noteSuccessForBundleID:guardBid];
-        else {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self noteCaptureFailure:@"no board"]; });
+        if (result.accepted) {
+            self->_missedBoardFrames.store(0);
+            [CDAppProfile noteSuccessForBundleID:guardBid];
         }
 
         if(result.recalibrated)[self saveCalibration];
@@ -824,17 +832,22 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             return;
         }
         if(!result.accepted) {
-            ++self->_analysisSeq;
-            self->_hasValidBoard.store(false);
-            if(self->_engineReady.load())self->_engine->stop();
-            uint64_t seq=self->_analysisSeq.load();
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if(self->_analysisSeq.load()==seq)[self.overlay clearBoardOverlay];
-                if(force) {
-                    BOOL ar=cfg.language==0;
-                    [self.overlay showStatusToast:ar?@"ابدأ مباراة جديدة لمعايرة الرقعة":@"Show the starting position to calibrate"];
-                }
-            });
+            int missed = self->_missedBoardFrames.fetch_add(1) + 1;
+            // 6-frame grace window keeps hints steady during piece animations, drag lifts, or brief UI popups
+            if (force || !self->_hasValidBoard.load() || missed >= 6) {
+                dispatch_async(dispatch_get_main_queue(), ^{ [self noteCaptureFailure:@"no board"]; });
+                ++self->_analysisSeq;
+                self->_hasValidBoard.store(false);
+                if(self->_engineReady.load())self->_engine->stop();
+                uint64_t seq=self->_analysisSeq.load();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if(self->_analysisSeq.load()==seq)[self.overlay clearBoardOverlay];
+                    if(force) {
+                        BOOL ar=cfg.language==0;
+                        [self.overlay showStatusToast:ar?@"ابدأ مباراة جديدة لمعايرة الرقعة":@"Show the starting position to calibrate"];
+                    }
+                });
+            }
             self->_visionBusy.store(false);
             if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
             return;
@@ -893,9 +906,39 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
 #pragma mark - Stockfish 19 Analysis
 
+- (BOOL)shouldShowHintsForBoard:(const ChessBoard &)board config:(CDConfig *)cfg {
+    if (!cfg) return YES;
+    switch (cfg.hintSide) {
+        case CDHintSideMySide: {
+            Color myColor = cfg.whiteAtBottom ? Color::White : Color::Black;
+            return board.sideToMove == myColor;
+        }
+        case CDHintSideWhiteOnly:
+            return board.sideToMove == Color::White;
+        case CDHintSideBlackOnly:
+            return board.sideToMove == Color::Black;
+        case CDHintSideBoth:
+        default:
+            return YES;
+    }
+}
+
 - (void)triggerAnalysisForCurrentBoard {
     CDConfig *cfg = [CDConfig sharedConfig];
     if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load()) return;
+
+    ChessBoard boardSnap = _currentBoard;
+    if (![self shouldShowHintsForBoard:boardSnap config:cfg]) {
+        uint64_t seq = ++_analysisSeq;
+        if (_engineReady.load() && _engine) _engine->stop();
+        BOOL whiteTurn = (boardSnap.sideToMove == Color::White);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_analysisSeq.load() != seq || !self->_hasValidBoard.load()) return;
+            [self.overlay showWaitingForTurn:whiteTurn config:cfg];
+        });
+        return;
+    }
+
     if (!_engineReady.load() || !self->_engine || !self->_engine->isInitialized()) {
         if (!_engineInitAttempted.load()) {
             [self initializeEngineAsync];
@@ -904,7 +947,6 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     }
 
     uint64_t seq = ++_analysisSeq;
-    ChessBoard boardSnap = _currentBoard;
     std::string fen = boardSnap.toFEN();
     auto oppBefore = _boardBeforeOpp;
     auto oppMove   = _lastOppMove;
@@ -1089,7 +1131,17 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     }
     if (!image) {
         CDLogBreadcrumb(@"capture.snapshot.web.empty");
-        CDLog(@"SKIP", @"WKWebView snapshot failed: %@", reason ?: @"unknown");
+        CDLog(@"SKIP", @"WKWebView snapshot failed (%@) — checking silent window fallback", reason ?: @"unknown");
+        if (![CDAppProfile windowSnapshotCrashedForBundleID:guardBid]) {
+            UIWindow *host = [CDBoardCapture findHostGameWindow];
+            if (host) {
+                RGBImage fallbackSnap = [CDBoardCapture captureWindowRGB:host];
+                if (fallbackSnap.valid()) {
+                    [self continueAfterSnapshot:fallbackSnap viewBoardFrame:CGRectZero uiTexts:[NSMutableArray array] model:chessdad::ModelReadResult() visionOnly:YES guardBid:guardBid];
+                    return;
+                }
+            }
+        }
         [CDLogger clearStageMarkerForBundleID:guardBid];
         _visionBusy.store(false);
         [self noteCaptureFailure:@"empty snapshot"];
@@ -1171,8 +1223,12 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
 - (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom {
     // The visible board remains authoritative; refresh it using the requested orientation as a starting point.
+    _refreshDisplay.store(true);
     [self.visionQueue async:^{
         self->_tracker.calibration.whiteAtBottom=whiteAtBottom;
+        if (self->_hasValidBoard.load()) {
+            [self triggerAnalysisForCurrentBoard];
+        }
     }];
     [self scheduleDebouncedCapture:0.05];
 }
@@ -1184,6 +1240,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
 - (void)overlayDidRequestResync {
     _resync.store(true);
+    _missedBoardFrames.store(0);
     ++_analysisSeq;
     _hasValidBoard.store(false);
     [self.overlay clearBoardOverlay];

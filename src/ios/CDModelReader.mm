@@ -226,11 +226,15 @@ id invokeObject(id obj,SEL sel,bool clsMethod=false) {
     @try {
 #ifdef __APPLE__
         // PAC-safe on arm64e: never cast raw IMP from method_getImplementation.
-        __unsafe_unretained id raw=((__unsafe_unretained id(*)(id,SEL))objc_msgSend)(obj,sel);
+        void *rawPtr=((void *(*)(id,SEL))objc_msgSend)(obj,sel);
+        if(!rawPtr)return nil;
+        __unsafe_unretained id raw=(__bridge id)rawPtr;
 #else
         IMP imp=method_getImplementation(m);
         if(!imp)return nil;
-        __unsafe_unretained id raw=((__unsafe_unretained id(*)(id,SEL))imp)(obj,sel);
+        void *rawPtr=((void *(*)(id,SEL))imp)(obj,sel);
+        if(!rawPtr)return nil;
+        id raw=(id)rawPtr;
 #endif
         if(!raw||!isSafeNSObject(raw))return nil;
         id value=raw;

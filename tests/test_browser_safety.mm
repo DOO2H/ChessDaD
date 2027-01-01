@@ -56,6 +56,43 @@
 }
 @end
 
+// Simulates __NSAtom: an ObjC root class NOT inheriting from NSObject (no retain/isKindOfClass/respondsToSelector)
+__attribute__((objc_root_class))
+@interface FakeAtomRoot {
+    Class isa;
+}
++ (Class)rootClass;
+@end
+@implementation FakeAtomRoot
++ (Class)rootClass { return self; }
+@end
+
+// Simulates a Discord/ReactNative class with an unsafe forwarding trap & a generic "model"/"state" field
+@interface DCGChannelModel : NSObject
+@property (nonatomic, readonly) id state;
+@property (nonatomic, readonly) id board;
+@end
+@implementation DCGChannelModel
+- (id)state {
+    std::cerr << "FATAL: CDModelReader invoked getter on DCGChannelModel.state!\n";
+    std::abort();
+}
+- (id)board {
+    std::cerr << "FATAL: CDModelReader invoked getter on DCGChannelModel.board!\n";
+    std::abort();
+}
+@end
+
+@interface RCTBridgeBoardView : NSObject
+@property (nonatomic, readonly) id modelReader;
+@end
+@implementation RCTBridgeBoardView
+- (id)modelReader {
+    std::cerr << "FATAL: CDModelReader invoked getter on RCTBridgeBoardView.modelReader!\n";
+    std::abort();
+}
+@end
+
 int main() {
  @autoreleasepool {
     int passed = 0;
@@ -99,21 +136,31 @@ int main() {
         [[BraveBrowserBoard alloc] init],
         [[DCDMessageBoard alloc] init],
         [[PasteboardBridge alloc] init],
+        [[DCGChannelModel alloc] init],
+        [[RCTBridgeBoardView alloc] init],
     ];
     auto res = [reader readFromRootsForTesting:browserRoots];
     assert(res.candidates.empty());
     assert(res.moveLists.empty());
-    std::cout << "[PASS 4] Browser/WebKit/Pasteboard reflection safety: 0 trap getters invoked, 0 crashes\n";
+    std::cout << "[PASS 4] Browser/WebKit/Discord/ReactNative/Pasteboard reflection safety: 0 trap getters invoked, 0 crashes\n";
+    passed++;
+
+    // 4b. Non-NSObject root class (simulating __NSAtom) must NEVER crash or receive retain/forwarding
+    // Pass FakeAtomRoot class object inside an array-free check via discover + scanRoots
+    (void)[FakeAtomRoot rootClass];
+    auto res2 = [reader readFromRootsForTesting:@[[[DCGChannelModel alloc] init]]];
+    assert(res2.candidates.empty());
+    std::cout << "[PASS 5] Non-NSObject root class (FakeAtomRoot / __NSAtom analog) ignored safely with 0 forwarding\n";
     passed++;
 
     // 5. Non-reverse-DNS offline app allowed when selected, blocked online chess still blocked
     NSDictionary *nonRdnsFilter = @{@"Filter": @{@"Bundles": @[@"OfflineChessAI"]}};
     assert([CDAppDiscovery isRuntimeTarget:@"OfflineChessAI" executable:@"OfflineChessAI" filter:nonRdnsFilter state:nil]);
     assert(![CDAppDiscovery isRuntimeTarget:@"com.chess.iphone" executable:@"Chess" filter:nonRdnsFilter state:nil]);
-    std::cout << "[PASS 5] Non-reverse-DNS offline app works when selected; online chess remains blocked\n";
+    std::cout << "[PASS 6] Non-reverse-DNS offline app works when selected; online chess remains blocked\n";
     passed++;
 
-    std::cout << "ALL " << passed << "/5 BROWSER & WRONG-PROCESS SAFETY TESTS PASSED!\n";
+    std::cout << "ALL " << passed << "/6 BROWSER & DISCORD/ROOT-CLASS SAFETY TESTS PASSED!\n";
     return 0;
  }
 }

@@ -16,6 +16,8 @@
 
 @interface CDTargetPicker ()
 @property (nonatomic, strong) NSArray<NSDictionary *> *apps;
+@property (nonatomic, strong) NSArray<NSDictionary *> *userApps;
+@property (nonatomic, strong) NSArray<NSDictionary *> *systemApps;
 @property (nonatomic, copy) NSString *selectedID;
 @property (nonatomic, assign) BOOL automatic;
 @property (nonatomic, assign) BOOL busy;
@@ -89,6 +91,15 @@
 - (void)readState {
     CDAppDiscovery *d=[CDAppDiscovery systemDiscovery];
     self.apps=[d availableApps];
+    NSMutableArray<NSDictionary *> *u=[NSMutableArray array];
+    NSMutableArray<NSDictionary *> *s=[NSMutableArray array];
+    for(NSDictionary *app in self.apps) {
+        BOOL sys=[app[@"isSystemApp"] boolValue] || [CDAppDiscovery isSystemAppPath:app[@"path"]];
+        if(sys)[s addObject:app];
+        else [u addObject:app];
+    }
+    self.userApps=u;
+    self.systemApps=s;
     self.selectedID=[d currentBundleID];
     self.automatic=[d isAutomatic];
     [self.tableView reloadData];
@@ -109,17 +120,30 @@
     });
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {return 2;}
+- (NSArray<NSDictionary *> *)appsForSection:(NSInteger)section {
+    if(section==1)return self.userApps ?: @[];
+    if(section==2)return self.systemApps ?: @[];
+    return @[];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {return 3;}
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section==0?1:self.apps.count;
+    if(section==0)return 1;
+    return [self appsForSection:section].count;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return section==1?@"التطبيقات المثبتة المسموحة • Allowed installed apps":nil;
+    if(section==1)return @"التطبيقات العادية • User Apps";
+    if(section==2)return @"تطبيقات النظام • System Apps";
+    return nil;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if(section==0)return self.status;
-    if(!self.apps.count)return @"لم يتم العثور على تطبيقات مسموحة مثبتة.\nNo allowed installed apps were found. Online chess apps are blocked.";
-    return @"اختر التطبيق الأوفلاين الذي تريد حقن الأداة فيه. تطبيقات الشطرنج أونلاين (مثل Chess.com و Lichess) محظورة ومخفية تلقائياً.\nPick the offline app to inject into. Online chess apps (Chess.com, Lichess, etc.) are hard-blocked and hidden.";
+    if(section==1&&!self.userApps.count)return @"لا توجد تطبيقات عادية مسموحة.\nNo allowed user apps found.";
+    if(section==2) {
+        if(!self.systemApps.count)return @"لا توجد تطبيقات نظام متاحة.\nNo system apps found.";
+        return @"اختر التطبيق الأوفلاين الذي تريد حقن الأداة فيه. تطبيقات الشطرنج أونلاين (مثل Chess.com و Lichess) محظورة ومخفية تلقائياً.\nPick the offline app to inject into. Online chess apps (Chess.com, Lichess, etc.) are hard-blocked and hidden.";
+    }
+    return nil;
 }
 
 - (UIImage *)iconForApp:(NSDictionary *)app {
@@ -156,7 +180,9 @@
         cell.imageView.image=[UIImage systemImageNamed:@"wand.and.stars"];
         cell.accessoryType=self.automatic?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
     } else {
-        NSDictionary *app=self.apps[indexPath.row];
+        NSArray<NSDictionary *> *list=[self appsForSection:indexPath.section];
+        if(indexPath.row>=(NSInteger)list.count)return cell;
+        NSDictionary *app=list[indexPath.row];
         cell.textLabel.text=app[@"displayName"];
         cell.detailTextLabel.text=app[@"bundleID"];
         cell.imageView.image=[self iconForApp:app];
@@ -178,8 +204,9 @@
     NSArray<NSString *> *args;
     if(indexPath.section==0)args=@[@"reset"];
     else {
-        if(indexPath.row>=(NSInteger)self.apps.count)return;
-        NSDictionary *app=self.apps[indexPath.row];
+        NSArray<NSDictionary *> *list=[self appsForSection:indexPath.section];
+        if(indexPath.row>=(NSInteger)list.count)return;
+        NSDictionary *app=list[indexPath.row];
         NSString *bid=app[@"bundleID"];
         if(![CDAppDiscovery isValidBundleID:bid] ||
            [CDAppDiscovery isBlockedBundleID:bid executable:app[@"executable"]]) {

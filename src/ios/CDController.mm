@@ -167,11 +167,13 @@ void CDCollectView(UIView *view,UIWindow *window,NSMutableArray *roots,NSMutable
     if(text.length&&text.length<=10000) {
         [texts addObject:@{@"text":text,@"frame":[NSValue valueWithCGRect:frame]}];
     }
-    // Custom views can expose accessibility elements without subviews; skip WebKit/Chromium views to avoid IPC stalls/crashes.
+    // Custom views can expose accessibility elements without subviews; skip WebKit/Chromium/Discord/ReactNative views.
     NSString *clsName = NSStringFromClass(view.class);
-    BOOL isWebView = [clsName hasPrefix:@"WK"] || [clsName hasPrefix:@"CRW"] ||
-                     [clsName containsString:@"WebView"] || [clsName containsString:@"Browser"];
-    if (!isWebView) {
+    BOOL isUnsafeView = [clsName hasPrefix:@"WK"] || [clsName hasPrefix:@"CRW"] ||
+                        [clsName hasPrefix:@"DCD"] || [clsName hasPrefix:@"RCT"] ||
+                        [clsName hasPrefix:@"RNS"] || [clsName containsString:@"Discord"] ||
+                        [clsName containsString:@"WebView"] || [clsName containsString:@"Browser"];
+    if (!isUnsafeView) {
         @try {
             for(id element in view.accessibilityElements) {
                 if(![element respondsToSelector:@selector(accessibilityLabel)])continue;
@@ -238,6 +240,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     [self loadCalibration];
 
     CDConfig *cfg = [CDConfig sharedConfig];
+    CDLog(@"CTRL", @"startIfAllowed bundle=%@ enabled=%d", NSBundle.mainBundle.bundleIdentifier ?: @"nil", cfg.enabled ? 1 : 0);
     // Never load Stockfish 19 + 94MB NNUE on app launch (prevents Jetsam kills in browsers/non-chess apps).
     // Engine initializes lazily only when a real chess board is detected or the user triggers analysis.
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -250,7 +253,15 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 }
 
 - (void)initializeEngineAsync {
+    CDConfig *cfg = [CDConfig sharedConfig];
+    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load() ||
+        [CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication]) {
+        CDLog(@"ENGINE", @"Gated Stockfish init (enabled=%d validBoard=%d suspended=%d)",
+              cfg.enabled ? 1 : 0, _hasValidBoard.load() ? 1 : 0, _suspended.load() ? 1 : 0);
+        return;
+    }
     if (_engineReady.load() || _engineInitInFlight.exchange(true)) return;
+    CDLog(@"ENGINE", @"Starting lazy Stockfish 19 + NNUE init after board detection");
     dispatch_async(self.engineQueue, ^{
         if (self->_engineReady.load() && self->_engine && self->_engine->isInitialized()) {
             self->_engineInitInFlight.store(false);
@@ -547,8 +558,12 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     }
     ModelReadResult model;
     @try {
-        model=[self.modelReader readFromRoots:roots];
+        if (_modelReader && [_modelReader isKindOfClass:[CDModelReader class]] &&
+            [_modelReader respondsToSelector:@selector(readFromRoots:)]) {
+            model=[_modelReader readFromRoots:roots];
+        }
     } @catch(NSException *e) {
+        CDLog(@"ERROR", @"ModelReader exception guarded: %@", e);
         NSLog(@"[ChessDaD] ModelReader caught exception: %@", e);
     }
 
@@ -566,8 +581,9 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     NSString *diagnosticReport=nil;
     if(cfg.diagnosticsEnabled) {
         NSString *marker=[[CDPaths diagnosticsDir] stringByAppendingPathComponent:@".captured"];
-        if(![NSFileManager.defaultManager fileExistsAtPath:marker])
-            diagnosticReport=[self.modelReader discoveryReport];
+        if(![NSFileManager.defaultManager fileExistsAtPath:marker] &&
+           _modelReader && [_modelReader respondsToSelector:@selector(discoveryReport)])
+            diagnosticReport=[_modelReader discoveryReport];
     }
     uint64_t epoch=_scopeEpoch.load();
 

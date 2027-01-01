@@ -16,6 +16,15 @@ int main(int argc, char** argv) {
     std::string realNnue = argv[1];
     int passed = 0;
 
+    // 0. Lazy construction: StockfishWrapper() must NOT initialize engine or start threads until initialize() is called
+    {
+        StockfishWrapper sf;
+        assert(!sf.isInitialized());
+        assert(!sf.hasValidNetwork());
+        std::cout << "[PASS 0] Lazy StockfishWrapper construction does not initialize engine or spawn threads\n";
+        passed++;
+    }
+
     // 1. Graceful failure on empty path (must NOT crash or exit)
     {
         StockfishWrapper sf;
@@ -174,6 +183,6 @@ int main(int argc, char** argv) {
         passed++;
     }
 
-    std::cout << "ALL " << passed << "/11 ENGINE ACTIVATION TESTS PASSED!\n";
+    std::cout << "ALL " << passed << "/12 ENGINE ACTIVATION TESTS PASSED!\n";
     return 0;
 }

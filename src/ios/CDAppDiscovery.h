@@ -23,6 +23,7 @@
 + (BOOL)isBlockedBundleID:(NSString *)bundleID;
 + (BOOL)isBlockedBundleID:(NSString *)bundleID executable:(NSString *)executable;
 + (BOOL)isBlockedAppAtPath:(NSString *)appPath info:(NSDictionary *)info;
++ (BOOL)isSystemAppPath:(NSString *)appPath;
 + (NSInteger)scoreForBundleID:(NSString *)bundleID executable:(NSString *)executable;
 + (BOOL)isRuntimeTarget:(NSString *)bundleID executable:(NSString *)executable filter:(NSDictionary *)filter;
 + (BOOL)isRuntimeTarget:(NSString *)bundleID executable:(NSString *)executable filter:(NSDictionary *)filter state:(NSDictionary *)state;

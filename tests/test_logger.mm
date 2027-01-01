@@ -19,14 +19,17 @@ int main() {
     [@"<?xml version=\"1.0\"?><plist><dict><key>Filter</key><dict><key>Bundles</key><array><string>com.doo2h.chessdad.disabled</string></array></dict></dict></plist>"
         writeToFile:filtPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 
-    // 1. Write diagnostic log lines
+    // 1. Write diagnostic log lines (including simulated dylib %ctor load line)
     [CDLogger logWithJailbreakRoot:jb tag:@"HELPER" message:@"cmd=select OK bound=com.offline.chess"];
+    [CDLogger logWithJailbreakRoot:jb tag:@"CTOR" message:@"dylib loaded in com.crazymind90.jliwcpy (pid=1234)"];
     [CDLogger logWithJailbreakRoot:jb tag:@"CTOR" message:@"Gated OUT (blocked=0 target=0 bundle=com.hammerandchisel.discord)"];
     [CDLogger logWithJailbreakRoot:jb tag:@"ENGINE" message:@"Stockfish init failed gracefully: Insufficient process memory"];
 
     NSString *logPath = [jb stringByAppendingPathComponent:@"var/mobile/Library/ChessDaD/diag/chessdad.log"];
     assert([fm fileExistsAtPath:logPath]);
-    std::cout << "[PASS 1] Log persisted to diag/chessdad.log\n";
+    struct stat lst;
+    assert(stat(logPath.fileSystemRepresentation, &lst) == 0 && (lst.st_mode & 0666) == 0666);
+    std::cout << "[PASS 1] Log persisted to diag/chessdad.log with mode 0666 (UID 501 writable)\n";
 
     // 2. Build full diagnostic report (must include Filter Plist contents + NNUE status + events)
     NSString *report = [CDLogger buildDiagnosticReportWithJailbreakRoot:jb];

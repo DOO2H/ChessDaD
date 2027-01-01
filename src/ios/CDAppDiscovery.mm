@@ -324,6 +324,16 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
     return NO;
 }
 
++ (BOOL)isSystemAppPath:(NSString *)appPath {
+    if(![appPath isKindOfClass:[NSString class]]||!appPath.length)return NO;
+    // System and jailbreak /Applications directories (including /System/Applications and /.jbroot-.../Applications)
+    if([appPath hasPrefix:@"/Applications/"]||[appPath hasPrefix:@"/System/"]||
+       [appPath rangeOfString:@"/Applications/"].location!=NSNotFound) {
+        return YES;
+    }
+    return NO;
+}
+
 + (NSInteger)scoreForBundleID:(NSString *)bid executable:(NSString *)exe {
     if([self isBlockedBundleID:bid executable:exe])return 0;
     NSString *b=Norm(bid),*e=Norm(exe?:@"");
@@ -410,8 +420,10 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
         }
         if(icon.length)break;
     }
+    BOOL isSystem=[CDAppDiscovery isSystemAppPath:app];
     [out addObject:@{@"bundleID":bid,@"executable":exe,@"displayName":display,
-                     @"path":app,@"iconPath":icon,@"score":@(score)}];
+                     @"path":app,@"iconPath":icon,@"score":@(score),
+                     @"isSystemApp":@(isSystem)}];
 }
 
 - (NSArray<NSDictionary *> *)availableApps {

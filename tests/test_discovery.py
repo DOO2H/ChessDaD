@@ -470,6 +470,28 @@ int main(int argc,char **argv) {
   check(h("select", "ChessAiRumble").returncode != 0 and filt.read_bytes() == before_filt,
         "v1.0.6 select refuses ChessAiRumble (blocked Chess.com bundle) and preserves filter")
 
+  # v1.0.7 tests: picker user vs system sections + separate offline ChessAiRumble app allowed
+  v7_list = listing()
+  by_id = {a["bundleID"]: a for a in v7_list}
+  check(by_id["com.apple.mobilesafari"].get("isSystemApp") is True,
+        "v1.0.7 Safari in /Applications is categorized as system app")
+  check(by_id["com.hammerandchisel.discord"].get("isSystemApp") is False,
+        "v1.0.7 Discord in /var/containers/Bundle/Application is categorized as user app")
+  check(by_id["com.offline.chess"].get("isSystemApp") is False,
+        "v1.0.7 offline chess in /var/containers/Bundle/Application is categorized as user app")
+
+  # Install a genuinely separate offline ChessAiRumble app at a DIFFERENT path (not Chess.com UUID, no Chess.com Info.plist)
+  sep_car = apps / "OFFLINE-CAR-7777" / "ChessAiRumble.app"
+  app("ChessAiRumble", "ChessAiRumble", "ChessAiRumble Offline", path=sep_car, binary=True)
+  v7_list2 = listing()
+  by_id2 = {a["bundleID"]: a for a in v7_list2}
+  check("ChessAiRumble" in by_id2 and by_id2["ChessAiRumble"].get("isSystemApp") is False,
+        "v1.0.7 separate offline ChessAiRumble at different path appears in user-apps section")
+  rs_car = h("select", "ChessAiRumble")
+  check(rs_car.returncode == 0 and read(filt) == {"Filter": {"Bundles": ["ChessAiRumble"]}} and
+        runtime("ChessAiRumble", "ChessAiRumble") == (1, 0),
+        "v1.0.7 separate offline ChessAiRumble is selectable and writes exact filter")
+
 
 finally:
  shutil.rmtree(BUILD,ignore_errors=True)

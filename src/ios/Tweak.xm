@@ -62,16 +62,18 @@ static BOOL gChessDaDAllowed = NO;
 %ctor {
     @autoreleasepool {
         @try {
+            NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"nil";
+            CDLog(@"CTOR", @"dylib loaded in %@ (pid=%d)", bid, (int)getpid());
             // Hard-block known online chess apps & non-target processes even if filter plist is manually edited
             BOOL blocked = [CDScopeGuard isCurrentProcessBlocked];
             BOOL isTarget = !blocked && [CDModelReader isTargetApplication];
             if (blocked || !isTarget) {
                 gChessDaDAllowed = NO;
-                CDLog(@"CTOR", @"Gated OUT (blocked=%d target=%d bundle=%@)", blocked ? 1 : 0, isTarget ? 1 : 0, NSBundle.mainBundle.bundleIdentifier ?: @"nil");
+                CDLog(@"CTOR", @"Gated OUT (blocked=%d target=%d bundle=%@)", blocked ? 1 : 0, isTarget ? 1 : 0, bid);
                 return;
             }
             gChessDaDAllowed = YES;
-            CDLog(@"CTOR", @"Gated IN (bundle=%@ path=%@)", NSBundle.mainBundle.bundleIdentifier ?: @"nil", NSBundle.mainBundle.bundlePath ?: @"nil");
+            CDLog(@"CTOR", @"Gated IN (bundle=%@ path=%@)", bid, NSBundle.mainBundle.bundlePath ?: @"nil");
             %init(ChessDaDHooks);
 
             // Fallback attach in case keyWindow was already visible before ctor finished

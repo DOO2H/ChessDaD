@@ -32,10 +32,26 @@ std::string normalizedName(NSString *s) {
     for(unsigned char c:utf8(s))if(std::isalnum(c))out.push_back((char)std::tolower(c));
     return out;
 }
+bool isSafeNSObjectClass(Class c) {
+    if(!c)return false;
+#ifdef __APPLE__
+    if(class_isMetaClass(c))return false;
+#endif
+    Class nsObj=[NSObject class];
+    for(int d=0;c&&d<64;++d,c=class_getSuperclass(c)) {
+        if(c==nsObj)return true;
+    }
+    return false;
+}
+bool isSafeNSObject(id o) {
+    if(!o)return false;
+    Class c=object_getClass(o);
+    return isSafeNSObjectClass(c);
+}
 bool relevant(const std::string& n0) {
     std::string n=lower(n0);
-    if(contains(n,"pasteboard")||contains(n,"keyboard")||contains(n,"storyboard")||contains(n,"clipboard"))return false;
-    return contains(n,"board")||contains(n,"chess")||contains(n,"game")||contains(n,"move")||contains(n,"fen")||contains(n,"pgn");
+    if(contains(n,"pasteboard")||contains(n,"keyboard")||contains(n,"storyboard")||contains(n,"clipboard")||contains(n,"onboard"))return false;
+    return contains(n,"chess")||contains(n,"board")||contains(n,"fen")||contains(n,"pgn");
 }
 bool ownClass(Class c) {
     std::string n=str(class_getName(c));
@@ -50,10 +66,14 @@ bool unsafeReflectClass(Class c) {
     std::string n=str(class_getName(c));
     if(n.empty())return true;
     // Never invoke arbitrary ObjC getters/ivars on Swift-mangled, Unity, Metal, AdSDK, GameKit, or system UI classes.
+    if(!isSafeNSObjectClass(c))return true;
     static const char* skip[]={
-        "_Tt","__Swift","Swift.","Unity","MTL","EAGL","CAEAGL","CAMetal",
-        "GAD","FBSDK","FIR","APM","SK","GK","AV","WK","UI","NS","CA","CF","OS_",
-        "CRW","Chrome","Brave","Web","Browser","Tab","SF","MOZ","FxiOS","GURL","BVC","Omnibox","DCD","Discord","RCT","RNS","RN","EX"
+        "_Tt","__Swift","Swift.","__NSAtom","NSProxy","_NSZombie","Object",
+        "Unity","MTL","EAGL","CAEAGL","CAMetal",
+        "GAD","FBSDK","FIR","GUL","APM","SK","GK","AV","WK","UI","NS","CA","CF","OS_",
+        "CRW","Chrome","Brave","Web","Browser","Tab","SF","MOZ","FxiOS","GURL","BVC","Omnibox",
+        "DCD","DCG","DCN","Discord","RCT","RNS","RN","RTC","EX","HERMES","JSI","Folly",
+        "PIN","YY","IG","AS","SD","LOT","Sentry"
     };
     for(auto p:skip)if(n.rfind(p,0)==0)return true;
     return false;
@@ -178,16 +198,25 @@ std::vector<Field> fieldsOf(Class c) {
 
 Method safeMethod(id obj,SEL sel,bool clsMethod=false) {
     if(!obj||!sel)return nullptr;
-    Class c=clsMethod?object_getClass((id)obj):object_getClass(obj);
-    // For a class object, object_getClass returns its metaclass.
-    (void)clsMethod;
+    if(clsMethod) {
+        if(!isSafeNSObjectClass((Class)obj))return nullptr;
+    } else {
+        if(!isSafeNSObject(obj))return nullptr;
+    }
+    if(![obj respondsToSelector:sel])return nullptr;
+    Class c=object_getClass(obj);
+    if(!c)return nullptr;
     Method m=class_getInstanceMethod(c,sel);
     if(!m||method_getNumberOfArguments(m)!=2)return nullptr;
+#ifdef __APPLE__
+    IMP imp=method_getImplementation(m);
+    if(!imp||imp==(IMP)_objc_msgForward)return nullptr;
+#endif
     return m;
 }
 
-id invokeObject(id obj,SEL sel) {
-    Method m=safeMethod(obj,sel);
+id invokeObject(id obj,SEL sel,bool clsMethod=false) {
+    Method m=safeMethod(obj,sel,clsMethod);
     if(!m)return nil;
     const char* enc=method_getTypeEncoding(m);
     if(!enc)return nil;
@@ -197,12 +226,14 @@ id invokeObject(id obj,SEL sel) {
     @try {
 #ifdef __APPLE__
         // PAC-safe on arm64e: never cast raw IMP from method_getImplementation.
-        id value=((id(*)(id,SEL))objc_msgSend)(obj,sel);
+        __unsafe_unretained id raw=((__unsafe_unretained id(*)(id,SEL))objc_msgSend)(obj,sel);
 #else
         IMP imp=method_getImplementation(m);
         if(!imp)return nil;
-        id value=((id(*)(id,SEL))imp)(obj,sel);
+        __unsafe_unretained id raw=((__unsafe_unretained id(*)(id,SEL))imp)(obj,sel);
 #endif
+        if(!raw||!isSafeNSObject(raw))return nil;
+        id value=raw;
         return value;
     } @catch(NSException *e) { (void)e; return nil; }
 }
@@ -212,10 +243,12 @@ bool scalarType(const std::string& t) {
 }
 
 id readField(id obj,const Field& f) {
-    if(!obj||f.type.empty()||f.type[0]!='@'||(f.type.size()>1&&f.type[1]=='?'))return nil;
+    if(!isSafeNSObject(obj)||f.type.empty()||f.type[0]!='@'||(f.type.size()>1&&f.type[1]=='?'))return nil;
+    // Never call object_getIvar on arbitrary host objects: ARC retains the raw pointer and
+    // crashes with SIGTRAP (___forwarding___.cold.3) on non-NSObject root classes like __NSAtom.
+    if(!f.property)return nil;
     @try {
-        if(f.property)return invokeObject(obj,sel_registerName(f.getter.c_str()));
-        if(f.ivar)return object_getIvar(obj,f.ivar);
+        return invokeObject(obj,sel_registerName(f.getter.c_str()),false);
     } @catch(NSException *e) {(void)e;}
     return nil;
 }
@@ -361,6 +394,7 @@ bool turnField(id obj,const std::vector<Field>& fs,Color& turn) {
 }
 
 bool isTerminalValue(id o) {
+    if(!isSafeNSObject(o))return true;
     return [o isKindOfClass:[NSString class]]||[o isKindOfClass:[NSNumber class]]||
            [o isKindOfClass:[NSData class]]||[o isKindOfClass:[NSDate class]]||
            [o isKindOfClass:[NSURL class]]||[o isKindOfClass:[NSNull class]];
@@ -492,11 +526,14 @@ static NSArray<NSString *> *_discoveredList;
 - (ModelReadResult)scanRoots:(NSArray *)roots {
     ModelReadResult result;
     [self discover];
+    // If the host app exposes zero chess-relevant ObjC classes (e.g. Discord/Chrome/Safari),
+    // skip reflection entirely to guarantee zero host-object messaging.
+    if(_classes.empty())return result;
     NSMutableArray *queue=[NSMutableArray array];
     std::vector<int> depths;
     std::set<const void *> visited;
     auto enqueue=[&](id o,int depth) {
-        if(!o||isTerminalValue(o)||depth>6||queue.count>=600)return;
+        if(!isSafeNSObject(o)||isTerminalValue(o)||depth>6||queue.count>=600)return;
         if(isClassObject(o))return;
         const void *ptr=identity(o);
         if(!visited.insert(ptr).second)return;
@@ -507,10 +544,11 @@ static NSArray<NSString *> *_discoveredList;
     // Inspect existing singleton instances, without creating model objects.
     for(const auto& entry:_classes) {
         Class c=entry.first;
+        if(!isSafeNSObjectClass(c)||unsafeReflectClass(c))continue;
         for(const char* name:{"shared","sharedInstance","sharedManager","defaultInstance"}) {
             SEL sel=sel_registerName(name);
-            if(class_getInstanceMethod(object_getClass(c),sel)) {
-                id instance=invokeObject((id)c,sel);
+            if(safeMethod((id)c,sel,true)) {
+                id instance=invokeObject((id)c,sel,true);
                 enqueue(instance,1);
             }
         }
@@ -536,13 +574,12 @@ static NSArray<NSString *> *_discoveredList;
                 }
                 continue;
             }
+            if(!isSafeNSObject(obj))continue;
             Class c=object_getClass(obj);
             if(ownClass(c)||unsafeReflectClass(c))continue;
             bool rel=relatedClass(c);
-            bool app=false;
-            for(Class k=c;k;k=class_getSuperclass(k))if(appClass(k)){app=true;break;}
-            if(!rel&&!app) {
-                // Unrelated system roots may still connect to the application's models.
+            if(!rel) {
+                // Only reflect on chess-relevant classes; never touch arbitrary host app objects.
                 continue;
             }
             auto fs=fieldsOf(c);

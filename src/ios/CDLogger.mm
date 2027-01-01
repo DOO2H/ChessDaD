@@ -24,6 +24,7 @@ static NSArray<NSString *> *CDLogFilePaths(NSString *jbRoot) {
     return @[
         CDResolveJB(jbRoot, @"var/mobile/Library/ChessDaD/diag/chessdad.log"),
         CDResolveJB(jbRoot, @"Library/Application Support/ChessDaD/chessdad.log"),
+        @"/tmp/chessdad-dylib.log",
     ];
 }
 
@@ -52,8 +53,8 @@ static BOOL CDAppendLine(NSString *path, NSString *line) {
         BOOL isDir = NO;
         if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) {
             [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
-            chmod(dir.fileSystemRepresentation, 0755);
         }
+        chmod(dir.fileSystemRepresentation, 0777);
         // Rotate if file exceeds 128 KB (keep latest 64 KB)
         struct stat st;
         if (stat(path.fileSystemRepresentation, &st) == 0 && st.st_size > 131072) {
@@ -61,10 +62,10 @@ static BOOL CDAppendLine(NSString *path, NSString *line) {
             if (existing.length > 65536) {
                 NSData *tail = [existing subdataWithRange:NSMakeRange(existing.length - 65536, 65536)];
                 [tail writeToFile:path atomically:YES];
-                chmod(path.fileSystemRepresentation, 0644);
+                chmod(path.fileSystemRepresentation, 0666);
             }
         }
-        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0666);
         if (fd < 0) return NO;
         NSData *bytes = [line dataUsingEncoding:NSUTF8StringEncoding];
         const char *p = (const char *)bytes.bytes;
@@ -76,7 +77,7 @@ static BOOL CDAppendLine(NSString *path, NSString *line) {
             p += n;
             left -= (size_t)n;
         }
-        fchmod(fd, 0644);
+        fchmod(fd, 0666);
         close(fd);
         return left == 0;
     } @catch (NSException *e) {
@@ -114,6 +115,7 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
     @try {
         NSString *line = [NSString stringWithFormat:@"[%@] [%@] [%@] %@\n",
                           CDTimestampNow(), CDProcessLabel(), tag ?: @"INFO", message ?: @""];
+        NSLog(@"[ChessDaD][%@] %@", tag ?: @"INFO", message ?: @"");
         for (NSString *path in CDLogFilePaths(jbRoot)) {
             if (CDAppendLine(path, line)) break;
         }

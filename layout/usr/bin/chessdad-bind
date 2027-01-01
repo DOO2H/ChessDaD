@@ -1,7 +1,7 @@
 #!/bin/sh
-# ChessDaD safe bundle binder for Dopamine roothide / rootless
-# Identifies the target by reverse-DNS CFBundleIdentifier (never display name),
-# refuses all online chess apps and non-reverse-DNS IDs, and writes the filter
+# ChessDaD bundle binder for Dopamine roothide / rootless
+# Preserves existing/manual selections, supports any valid bundle ID (excluding
+# com.apple.preferences and com.doo2h.chessdad.disabled), and writes the filter
 # and state plists directly from the root shell with multi-location fallbacks.
 set -e
 
@@ -36,7 +36,7 @@ atomic_write() {
 
 is_valid_bundle_id() {
   case "$1" in
-    ""|*..*|*/*|*[!A-Za-z0-9._-]*) return 1 ;;
+    ""|*..*|*/*) return 1 ;;
     *) return 0 ;;
   esac
 }
@@ -45,18 +45,9 @@ is_blocked_id() {
   is_valid_bundle_id "$1" || return 0
   L="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
   case "$L" in
-    com.chess.*|*chess.com*|*lichess*|*chess24*|*playmagnus*|*chesskingdom*|*socialchess*|*chessonline*|*chessfriends*|*chessuniverse*|*chessable*|*redhotpawn*|*com.woodchop.chess*|*com.hapticapps.chess*|*com.hapticapps.ctl*|*com.miniclip.chess*|*chessfusion*|*com.gravity.tfa*|com.apple.preferences|*com.doo2h.chessdad*)
+    com.apple.preferences|com.doo2h.chessdad.disabled)
       return 0
       ;;
-  esac
-  N="$(printf '%s' "$L" | tr -cd 'a-z0-9')"
-  case "$N" in
-    *chess*online*|*chess*multiplayer*|*chess*pvp*|*rumble*online*|*rumble*multiplayer*|*rumble*pvp*)
-      return 0
-      ;;
-  esac
-  case "$L:$N" in
-    *com.gravity.*:*chess*) return 0 ;;
   esac
   return 1
 }
@@ -65,20 +56,44 @@ clear_state_files() {
   rm -f "$USER_DATA/binding.plist" "$APP_SUPPORT/binding.plist" "$JB_PREFIX/usr/libexec/chessdad-binding.plist" 2>/dev/null || true
 }
 
+read_existing_binding() {
+  for ST in "$USER_DATA/binding.plist" "$APP_SUPPORT/binding.plist" "$JB_PREFIX/usr/libexec/chessdad-binding.plist"; do
+    [ -f "$ST" ] || continue
+    SBID="$(/usr/libexec/PlistBuddy -c 'Print :BundleID' "$ST" 2>/dev/null || true)"
+    SEXE="$(/usr/libexec/PlistBuddy -c 'Print :Executable' "$ST" 2>/dev/null || true)"
+    SMAN="$(/usr/libexec/PlistBuddy -c 'Print :Manual' "$ST" 2>/dev/null || true)"
+    if [ -n "$SBID" ] && ! is_blocked_id "$SBID"; then
+      MANFLAG="0"
+      [ "$SMAN" = "true" ] || [ "$SMAN" = "1" ] && MANFLAG="1"
+      printf 'bind|%s|%s|%s\n' "$SBID" "$SEXE" "$MANFLAG"
+      return 0
+    fi
+  done
+  if [ -f "$PLIST_PATH" ]; then
+    FBID="$(/usr/libexec/PlistBuddy -c 'Print :Filter:Bundles:0' "$PLIST_PATH" 2>/dev/null || true)"
+    if [ -n "$FBID" ] && ! is_blocked_id "$FBID"; then
+      printf 'bind|%s||0\n' "$FBID"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 shell_fallback_resolve() {
+  EXISTING="$(read_existing_binding || true)"
+  if [ -n "$EXISTING" ]; then
+    printf '%s\n' "$EXISTING"
+    return 0
+  fi
   BEST_SCORE=0
   BEST_BID=""
   BEST_EXE=""
-  APP_ROOTS="/var/containers/Bundle/Application $JB_PREFIX/var/containers/Bundle/Application /Applications $JB_PREFIX/Applications"
-  [ -n "${CHESSDAD_APP_ROOT:-}" ] && APP_ROOTS="$CHESSDAD_APP_ROOT/var/containers/Bundle/Application $CHESSDAD_APP_ROOT/Applications"
+  APP_ROOTS="/var/containers/Bundle/Application $JB_PREFIX/var/containers/Bundle/Application /Applications $JB_PREFIX/Applications /var/containers/Bundle/trollstore /var/mobile/Containers/Bundle/Application /var/jb/Applications"
+  [ -n "${CHESSDAD_APP_ROOT:-}" ] && APP_ROOTS="$CHESSDAD_APP_ROOT/var/containers/Bundle/Application $CHESSDAD_APP_ROOT/Applications $CHESSDAD_APP_ROOT/var/containers/Bundle/trollstore"
   for ROOT in $APP_ROOTS; do
     [ -d "$ROOT" ] || continue
-    for info in "$ROOT"/*/*.app/Info.plist "$ROOT"/*.app/Info.plist; do
+    for info in "$ROOT"/*/*.app/Info.plist "$ROOT"/*.app/Info.plist "$ROOT"/*/*/*.app/Info.plist; do
       [ -f "$info" ] || continue
-      LINFO="$(printf '%s' "$info" | tr '[:upper:]' '[:lower:]')"
-      case "$LINFO" in
-        *9382a3fc-efb8-4307-9c3b-36facba48acf*) continue ;;
-      esac
       BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info" 2>/dev/null || true)"
       EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$info" 2>/dev/null || true)"
       [ -n "$BID" ] || continue
@@ -88,9 +103,6 @@ shell_fallback_resolve() {
       LB="$(printf '%s' "$BID" | tr '[:upper:]' '[:lower:]')"
       NB="$(printf '%s' "$LB" | tr -cd 'a-z0-9')"
       NE="$(printf '%s' "$EXE" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
-      case "$NE" in
-        *lichess*|*chess24*|*playmagnus*|*chesskingdom*|*socialchess*|*chessonline*|*chessfriends*|*chessuniverse*|*redhotpawn*|*chessable*|*chessfusion*) continue ;;
-      esac
       SCORE=0
       case "$LB" in
         com.chessairumble.app|com.chessairumble) SCORE=100 ;;
@@ -129,7 +141,7 @@ BID="$(printf '%s' "$RESOLVED" | cut -d'|' -f2)"
 EXE="$(printf '%s' "$RESOLVED" | cut -d'|' -f3)"
 MANUAL="$(printf '%s' "$RESOLVED" | cut -d'|' -f4)"
 
-# Final safety gate: never write a blocked or non-reverse-DNS bundle ID.
+# Guard only against excluded/invalid bundle IDs (Settings and disabled placeholder).
 if [ "$ACTION" = "bind" ] || [ "$ACTION" = "keep" ]; then
   if is_blocked_id "$BID"; then
     ACTION="disable"
@@ -188,21 +200,20 @@ FILTER_OK=0
 STATE_OK=0
 
 if [ "$ACTION" = "bind" ] && [ -n "$BID" ]; then
-  if write_state_file "$BID" "$EXE"; then STATE_OK=1; fi
   if write_filter_file "$BID"; then FILTER_OK=1; fi
+  if write_state_file "$BID" "$EXE"; then STATE_OK=1; fi
 elif [ "$ACTION" = "disable" ]; then
   clear_state_files
   if write_filter_file "com.doo2h.chessdad.disabled"; then FILTER_OK=1; fi
-  echo "[ChessDaD] No supported chess application was found."
+  echo "[ChessDaD] No chess application auto-selected; choose any app in Settings -> ChessDaD."
 elif [ "$ACTION" = "keep" ] && [ -n "$BID" ]; then
+  if write_filter_file "$BID"; then FILTER_OK=1; fi
   if write_state_file "$BID" "$EXE"; then STATE_OK=1; fi
-  FILTER_OK=1
-  echo "[ChessDaD] No supported chess application was found."
 fi
 
 if [ "$FILTER_OK" -eq 1 ]; then
   rm -f "$JB_PREFIX/usr/libexec/chessdad-previous-filter.plist" 2>/dev/null || true
-  if [ "$ACTION" = "bind" ]; then
+  if [ "$ACTION" = "bind" ] || [ "$ACTION" = "keep" ]; then
     echo "[ChessDaD] Bound to $BID"
   fi
   echo "[ChessDaD] Filter: $PLIST_PATH"
@@ -210,7 +221,7 @@ if [ "$FILTER_OK" -eq 1 ]; then
   exit 0
 fi
 
-# Fallback: if root shell could not write filter directly, try helper auto (which prints full diagnostics on failure).
+# Fallback: if root shell could not write filter directly, try helper auto.
 if [ -x "$HELPER" ]; then
   exec "$HELPER" auto
 fi

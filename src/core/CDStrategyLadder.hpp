@@ -10,7 +10,7 @@ enum class Strategy {
     WindowSnapshot   = 1,   // vision only: window snapshot (drawViewHierarchyInRect), no reflection, no view walking
     WebViewSnapshot  = 2,   // vision only: WKWebView takeSnapshotWithConfiguration (no host window drawing)
     ManualTap        = 3,   // capture only when the floating button is tapped (no timer)
-    Disabled         = 4    // every strategy failed
+    Disabled         = 4    // retained for enum compatibility; ladder never auto-disables
 };
 
 inline const char* strategyName(Strategy s) {
@@ -29,7 +29,7 @@ inline Strategy strategyFromName(const std::string& n, Strategy fallback) {
     if (n == "window-snapshot") return Strategy::WindowSnapshot;
     if (n == "wkwebview-snapshot") return Strategy::WebViewSnapshot;
     if (n == "screen-only-manual") return Strategy::ManualTap;
-    if (n == "disabled") return Strategy::Disabled;
+    if (n == "disabled") return Strategy::ManualTap; // Never stay locked in disabled
     return fallback;
 }
 
@@ -62,6 +62,7 @@ inline std::vector<Strategy> ladderOrder(bool visionOnlyHost) {
 }
 
 // Next strategy after current that does not use crashedStage (empty stage = any failure).
+// Clamps at Strategy::ManualTap (no automatic capture timer) instead of permanently disabling.
 inline Strategy nextStrategy(Strategy current, const std::string& crashedStage, bool visionOnlyHost) {
     auto order = ladderOrder(visionOnlyHost);
     bool seen = false;
@@ -77,7 +78,7 @@ inline Strategy nextStrategy(Strategy current, const std::string& crashedStage, 
             if (s != current && (crashedStage.empty() || !stageIsCaptureSpecific(crashedStage) || !strategyUsesStage(s, crashedStage))) return s;
         }
     }
-    return Strategy::Disabled;
+    return Strategy::ManualTap;
 }
 
 } // namespace chessdad

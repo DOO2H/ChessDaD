@@ -452,7 +452,7 @@ static NSArray<NSString *> *_discoveredList;
     NSString *bid=b.bundleIdentifier;
     id value=[b objectForInfoDictionaryKey:@"CFBundleExecutable"];
     NSString *exe=[value isKindOfClass:[NSString class]]?value:[b.executablePath lastPathComponent];
-    if([CDAppDiscovery isBlockedAppAtPath:b.bundlePath info:b.infoDictionary])return NO;
+    if(!bid.length || [CDAppDiscovery isBlockedBundleID:bid])return NO;
 #ifdef __APPLE__
     auto readPlist=^NSDictionary *(NSString *p) {
         if(!p.length)return nil;
@@ -479,7 +479,6 @@ static NSArray<NSString *> *_discoveredList;
             break;
         }
     }
-    if(!filter&&!state&&[[NSFileManager defaultManager] isReadableFileAtPath:path])return NO;
     return [CDAppDiscovery isRuntimeTarget:bid executable:exe filter:filter state:state];
 #else
     return [CDAppDiscovery isRuntimeTarget:bid executable:exe filter:nil state:nil];

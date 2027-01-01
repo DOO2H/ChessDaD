@@ -52,17 +52,8 @@ static NSDictionary *CDReadNewestPrefs(void) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    if(self.discovering)return;
-    self.discovering=YES;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-        NSString *out=nil;
-        int rc=[CDTargetPicker runHelper:@[@"auto"] output:&out];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.discovering=NO;
-            if(rc)NSLog(@"[ChessDaD] Automatic discovery failed: %@",out);
-            [self reloadSpecifiers];
-        });
-    });
+    // Preserve the user's manual selection; never run `helper auto` automatically when opening Settings.
+    [self reloadSpecifiers];
 }
 
 - (void)openTargetPicker:(PSSpecifier *)specifier {

@@ -57,7 +57,7 @@ int main() {
     int launches = 0;
     for (int i = 0; i < 7; i++) {
         Strategy before = [CDAppProfile strategyForBundleID:bid visionOnly:YES];
-        if (before == Strategy::Disabled) break;
+        if (before == Strategy::ManualTap) break;
         crashInStage(bid, stages[i]);
         NSString *stage = [CDLogger consumeCrashMarkerForBundleID:bid];
         ok(stage.length > 0, "crash marker survived child SIGSEGV");
@@ -67,8 +67,8 @@ int main() {
         ok(after != before, "strategy changed after crash");
     }
     Strategy end = [CDAppProfile strategyForBundleID:bid visionOnly:YES];
-    ok(end == Strategy::Disabled, "after repeated crashes Chrome ends disabled, not looping");
-    ok(launches >= 3 && launches <= 4, "disabled only after the ladder was exhausted");
+    ok(end == Strategy::ManualTap, "after repeated crashes Chrome settles at screen-only-manual, never disabled");
+    ok(launches >= 2 && launches <= 4, "reached screen-only-manual after the automatic strategies were exhausted");
 
     NSString *report = [CDAppProfile reportWithJailbreakRoot:nil];
     ok([report containsString:@"AUTO-HEAL:"], "diagnostic report contains AUTO-HEAL history");

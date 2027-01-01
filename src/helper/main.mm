@@ -158,8 +158,8 @@ int main(int argc,char **argv) {
         NSString *bid=[NSString stringWithUTF8String:argv[2]];
         NSDictionary *app=[d currentApp];
         if(!app||![[app objectForKey:@"bundleID"] isEqualToString:bid]||
-           [CDAppDiscovery isBlockedBundleID:bid?:@"" executable:[app objectForKey:@"executable"]]) {
-            fprintf(stderr,"Refused: only the currently bound supported application can be stopped.\n");
+           [CDAppDiscovery isBlockedBundleID:bid?:@""]) {
+            fprintf(stderr,"Refused: only the currently bound application can be stopped.\n");
             return 1;
         }
         return StopApp(app);

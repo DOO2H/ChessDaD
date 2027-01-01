@@ -65,6 +65,7 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
     Strategy s = strategyFromName([[m objectForKey:@"strategy"] UTF8String] ?: "", defaultStrategy(visionOnly));
     // A vision-only host must never run native reflection.
     if (visionOnly && s == Strategy::NativeReflection) s = Strategy::WindowSnapshot;
+    if (s == Strategy::Disabled) s = Strategy::ManualTap;
     return s;
 }
 
@@ -80,7 +81,7 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
         // v1.0.10: the v1.0.9 demotions (Chrome ended at disabled) were caused by a vision stack
         // overflow, not by the capture strategy. Reset every profile once so each app starts
         // again from its default strategy (window-snapshot for browsers).
-        if ([[m objectForKey:@"schema"] intValue] < 1010) {
+        if ([[m objectForKey:@"schema"] intValue] < 1011) {
             NSString *prev = [m objectForKey:@"strategy"] ?: @"?";
             Strategy def = defaultStrategy(visionOnly);
             [m setObject:prev forKey:@"schema-prev"];
@@ -89,10 +90,10 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
             [m setObject:@0 forKey:@"insistStreak"];
             [m setObject:[NSNumber numberWithBool:NO] forKey:@"windowSnapshotCrashed"];
             [m setObject:[NSNumber numberWithBool:NO] forKey:@"webSnapshotCrashed"];
-            [m setObject:@1010 forKey:@"schema"];
-            CDAddHistory(m, [NSString stringWithFormat:@"UPGRADE 1.0.10: reset strategy %@ -> %s (v1.0.9 demotions came from a vision stack overflow)", prev, strategyName(def)]);
+            [m setObject:@1011 forKey:@"schema"];
+            CDAddHistory(m, [NSString stringWithFormat:@"UPGRADE 1.0.11: reset strategy %@ -> %s (unrestricted profile recovery)", prev, strategyName(def)]);
             CDSaveProfile(jbRoot, bundleID, m);
-            CDLog(@"HEAL", @"UPGRADE 1.0.10: %@ strategy reset %@ -> %s", bundleID, prev, strategyName(def));
+            CDLog(@"HEAL", @"UPGRADE 1.0.11: %@ strategy reset %@ -> %s", bundleID, prev, strategyName(def));
             [CDLogger resetSafeModeForBundleID:bundleID];
         }
         Strategy s = CDCurrent(m, visionOnly);
@@ -129,7 +130,7 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
         CDLog(@"HEAL", @"%@", line);
         return next;
     } @catch (NSException *e) {
-        return Strategy::Disabled;
+        return Strategy::ManualTap;
     }
 }
 
@@ -137,24 +138,29 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
     @try {
         NSMutableDictionary *m = CDLoadProfile(nil, bundleID, visionOnly);
         Strategy cur = CDCurrent(m, visionOnly);
-        if (cur == Strategy::Disabled) return NO;
+        if (cur == Strategy::ManualTap) return NO;
+        // Passive "no board" checks (e.g., sitting in a menu/lobby before starting a game) must not demote the strategy.
+        BOOL isPassiveNoBoard = (!insisted && [kind isEqualToString:@"no board"]);
+        if (isPassiveNoBoard) return NO;
         int fails = [[m objectForKey:@"failStreak"] intValue] + 1;
         int insist = [[m objectForKey:@"insistStreak"] intValue] + (insisted ? 1 : 0);
         [m setObject:@(fails) forKey:@"failStreak"];
         [m setObject:@(insist) forKey:@"insistStreak"];
-        // Demote when the user insists (3 extra taps while failing) or after 8 consecutive failed cycles.
+        // Demote when the user insists (3 extra taps while failing) or after 8 consecutive capture failures.
         BOOL demote = (insist >= 3) || (fails >= 8);
         BOOL changed = NO;
         if (demote) {
             Strategy next = nextStrategy(cur, "", visionOnly);
-            NSString *line = [NSString stringWithFormat:@"AUTO-HEAL: %@ %@ x%d (insisted taps %d) with %s, switching to %s",
-                              bundleID, kind ?: @"failure", fails, insist, strategyName(cur), strategyName(next)];
-            CDAddHistory(m, line);
-            CDLog(@"HEAL", @"%@", line);
-            [m setObject:[NSString stringWithUTF8String:strategyName(next)] forKey:@"strategy"];
+            if (next != cur && next != Strategy::Disabled) {
+                NSString *line = [NSString stringWithFormat:@"AUTO-HEAL: %@ %@ x%d (insisted taps %d) with %s, switching to %s",
+                                  bundleID, kind ?: @"failure", fails, insist, strategyName(cur), strategyName(next)];
+                CDAddHistory(m, line);
+                CDLog(@"HEAL", @"%@", line);
+                [m setObject:[NSString stringWithUTF8String:strategyName(next)] forKey:@"strategy"];
+                changed = YES;
+            }
             [m setObject:@0 forKey:@"failStreak"];
             [m setObject:@0 forKey:@"insistStreak"];
-            changed = YES;
         }
         CDSaveProfile(nil, bundleID, m);
         return changed;
@@ -206,7 +212,7 @@ static Strategy CDCurrent(NSDictionary *m, BOOL visionOnly) {
         for (NSString *h in [d objectForKey:@"history"]) [s appendFormat:@"    %@\n", h];
     }
     if (!any) [s appendString:@"No per-app strategy profile yet (created on first launch of the bound app).\n"];
-    [s appendString:@"Ladder: native-reflection -> window-snapshot -> wkwebview-snapshot -> screen-only-manual -> disabled\n"];
+    [s appendString:@"Ladder: native-reflection -> window-snapshot -> wkwebview-snapshot -> screen-only-manual\n"];
     [s appendString:@"Auto-heal adapts the capture strategy and prevents crash loops; it cannot rewrite code for a brand-new bug that affects every strategy.\n\n"];
     return s;
 }

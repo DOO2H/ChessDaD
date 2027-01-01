@@ -268,32 +268,15 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     if (crashedStage.length) {
         chessdad::Strategy healed = [CDAppProfile healCrashForBundleID:guardBid stage:crashedStage visionOnly:visionOnlyAtStart];
         [CDLogger resetSafeModeForBundleID:guardBid];
-        if (healed == chessdad::Strategy::Disabled) {
-            CDLog(@"SAFE", @"AUTO-HEAL: %@ exhausted every strategy after crash at %@ — disabled", guardBid, crashedStage);
-        }
+        CDLog(@"HEAL", @"AUTO-HEAL: %@ recovered from crash at %@ -> %s", guardBid, crashedStage, chessdad::strategyName(healed));
     }
     chessdad::Strategy chosen = [CDAppProfile strategyForBundleID:guardBid visionOnly:visionOnlyAtStart];
+    if (chosen == chessdad::Strategy::Disabled) {
+        chosen = chessdad::Strategy::ManualTap;
+    }
+    _safeMode.store(false);
     _strategy.store((int)chosen);
     CDLog(@"HEAL", @"Strategy for %@: %s", guardBid, chessdad::strategyName(chosen));
-    if (chosen == chessdad::Strategy::Disabled) {
-        _safeMode.store(true);
-        CDLog(@"SAFE", @"SAFE MODE active for %@ (previous crash at stage %@) — capture/reflection disabled; reset from Settings > سجل التشخيص",
-              guardBid, [CDLogger safeModeStageForBundleID:guardBid] ?: @"unknown");
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self registerDarwinNotifications];
-            if ([CDConfig sharedConfig].enabled) {
-                [self attachOverlayWindow];
-                BOOL ar = ([CDConfig sharedConfig].language == 0);
-                NSString *stage = [CDLogger safeModeStageForBundleID:guardBid] ?: @"?";
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    [self.overlay showStatusToast:ar
-                        ? [NSString stringWithFormat:@"وضع الأمان: كراش سابق عند %@. أعد الضبط من الإعدادات", stage]
-                        : [NSString stringWithFormat:@"Safe mode: previous crash at %@. Reset from Settings", stage]];
-                });
-            }
-        });
-        return;
-    }
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil
                                                   usingBlock:^(NSNotification *n) {
         (void)n;
@@ -319,8 +302,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
 - (void)initializeEngineAsync {
     CDConfig *cfg = [CDConfig sharedConfig];
-    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load() ||
-        [CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication]) {
+    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load()) {
         CDLog(@"ENGINE", @"Gated Stockfish init (enabled=%d validBoard=%d suspended=%d)",
               cfg.enabled ? 1 : 0, _hasValidBoard.load() ? 1 : 0, _suspended.load() ? 1 : 0);
         return;
@@ -635,20 +617,8 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
     BOOL visionOnly = [CDScopeGuard isVisionOnlyHost];
     CDLogBreadcrumb(@"capture.scope.check");
-    // Hard scope check: pause automatically if blocked or (for native apps) an in-app online/PvP screen is visible
-    if ([CDScopeGuard isCurrentProcessBlocked] || ![CDModelReader isTargetApplication]) {
-        NSString *why = [CDScopeGuard isCurrentProcessBlocked] ? @"process blocked" : @"binding changed: this app is no longer the selected target";
-        CDLog(@"SKIP", @"capture.scope.check: %@", why);
-        CDLogBreadcrumb(@"capture.scope.detached");
-        [self detachBecauseBindingChanged:why];
-        return;
-    }
-    if (!visionOnly && [CDScopeGuard isOnlinePvPModeVisibleInWindow:host]) {
-        CDLog(@"SKIP", @"capture.scope.check: online/PvP screen visible — analysis suspended");
-        CDLogBreadcrumb(@"capture.scope.online");
-        [self suspendAnalysis];
-        BOOL ar = cfg.language == 0;
-        [self.overlay showStatusToast:ar ? @"تم إيقاف التحليل: وضع لعب أونلاين" : @"Analysis paused: online play detected"];
+    if ([CDScopeGuard isCurrentProcessBlocked]) {
+        [self detachBecauseBindingChanged:@"excluded process"];
         return;
     }
     _suspended.store(false);
@@ -657,8 +627,8 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
     chessdad::Strategy strategy = (chessdad::Strategy)_strategy.load();
     if (strategy == chessdad::Strategy::Disabled) {
-        _visionBusy.store(false);
-        return;
+        strategy = chessdad::Strategy::ManualTap;
+        _strategy.store((int)strategy);
     }
     BOOL useReflection = (strategy == chessdad::Strategy::NativeReflection) && !visionOnly;
     BOOL useWeb = (strategy == chessdad::Strategy::WebViewSnapshot);
@@ -1093,10 +1063,10 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         chessdad::Strategy s = [CDAppProfile strategyForBundleID:bid visionOnly:visionOnly];
         _strategy.store((int)s);
         if (s == chessdad::Strategy::Disabled) {
-            _safeMode.store(true);
-            [self.pollTimer invalidate];
-            self.pollTimer = nil;
-        } else if (s == chessdad::Strategy::ManualTap) {
+            s = chessdad::Strategy::ManualTap;
+            _strategy.store((int)s);
+        }
+        if (s == chessdad::Strategy::ManualTap) {
             [self.pollTimer invalidate];
             self.pollTimer = nil;
         }

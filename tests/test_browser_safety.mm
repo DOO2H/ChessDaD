@@ -137,17 +137,16 @@ int main() {
     std::cout << "[PASS 2] Inert default filter activates in 0 processes\n";
     passed++;
 
-    // 3. Blocked Chess.com bundle (both known UUID and renamed ChessAiRumble with Chess.com Info.plist)
+    // 3. Only Settings (com.apple.preferences) and disabled placeholder are excluded; all chess apps are allowed
     NSDictionary *ccInfo = @{
-        @"CFBundleIdentifier": @"ChessAiRumble",
+        @"CFBundleIdentifier": @"com.chess.iphone",
         @"CFBundleExecutable": @"Chess",
-        @"CFBundleDisplayName": @"Chess - Play & Learn Online",
-        @"CFBundleURLTypes": @[@{@"CFBundleURLSchemes": @[@"chess"]}]
+        @"CFBundleDisplayName": @"Chess - Play & Learn Online"
     };
-    NSDictionary *uuidInfo = @{@"CFBundleIdentifier": @"ChessAiRumble", @"CFBundleExecutable": @"Chess"};
-    assert([CDAppDiscovery isBlockedAppAtPath:@"/var/containers/Bundle/Application/9382A3FC-EFB8-4307-9C3B-36FACBA48ACF/Chess.app" info:uuidInfo]);
-    assert([CDAppDiscovery isBlockedAppAtPath:@"/var/containers/Bundle/Application/NEW-UUID-9999/Chess.app" info:ccInfo]);
-    std::cout << "[PASS 3] Chess.com blocked by UUID and by Chess.com Info.plist even when renamed to ChessAiRumble\n";
+    NSDictionary *settingsInfo = @{@"CFBundleIdentifier": @"com.apple.preferences", @"CFBundleExecutable": @"Preferences"};
+    assert(![CDAppDiscovery isBlockedAppAtPath:@"/var/containers/Bundle/Application/9382A3FC-EFB8-4307-9C3B-36FACBA48ACF/Chess.app" info:ccInfo]);
+    assert([CDAppDiscovery isBlockedAppAtPath:@"/Applications/Preferences.app" info:settingsInfo]);
+    std::cout << "[PASS 3] Chess apps unrestricted; Settings (com.apple.preferences) safely excluded\n";
     passed++;
 
     // 4. Browser reflection safety: CDModelReader must NEVER invoke getters on CRW/Chrome/Brave/Pasteboard classes!
@@ -177,11 +176,13 @@ int main() {
     std::cout << "[PASS 5] Non-NSObject root class (FakeAtomRoot / __NSAtom analog) ignored safely with 0 forwarding\n";
     passed++;
 
-    // 5. Non-reverse-DNS offline app allowed when selected, blocked online chess still blocked
+    // 5. Non-reverse-DNS apps and online chess apps both work when listed in filter
     NSDictionary *nonRdnsFilter = @{@"Filter": @{@"Bundles": @[@"OfflineChessAI"]}};
     assert([CDAppDiscovery isRuntimeTarget:@"OfflineChessAI" executable:@"OfflineChessAI" filter:nonRdnsFilter state:nil]);
     assert(![CDAppDiscovery isRuntimeTarget:@"com.chess.iphone" executable:@"Chess" filter:nonRdnsFilter state:nil]);
-    std::cout << "[PASS 6] Non-reverse-DNS offline app works when selected; online chess remains blocked\n";
+    NSDictionary *ccFilter = @{@"Filter": @{@"Bundles": @[@"com.chess.iphone"]}};
+    assert([CDAppDiscovery isRuntimeTarget:@"com.chess.iphone" executable:@"Chess" filter:ccFilter state:nil]);
+    std::cout << "[PASS 6] Any selected app (including non-reverse-DNS and online chess) passes runtime target check\n";
     passed++;
 
     // 7. Scene-based / WKWebView / Metal / nil-keyWindow / background-thread simulation

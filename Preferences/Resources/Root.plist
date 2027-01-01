@@ -32,7 +32,7 @@
 			<key>label</key>
 			<string>عام • General</string>
 			<key>footerText</key>
-			<string>يعمل داخل ChessAIRumble (ضد الكمبيوتر فقط). تطبيقات الشطرنج أونلاين محظورة بالكامل داخل الكود. • Active only in ChessAIRumble (vs AI). Online chess apps are hard-blocked.</string>
+			<string>يعمل داخل أي تطبيق تختاره من «التطبيق المستهدف». • Active in any application selected under Target Application.</string>
 		</dict>
 		<dict>
 			<key>cell</key>

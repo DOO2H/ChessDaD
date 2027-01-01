@@ -395,7 +395,7 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
     }
 }
 
-@end
+
 
 #pragma mark - Crash-loop guard / safe mode
 
@@ -443,7 +443,7 @@ static NSString *CDReadSmall(NSString *path) {
     return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
-@implementation CDLogger (CrashLoopGuard)
+
 
 + (void)markStageInProgress:(NSString *)stage bundleID:(NSString *)bundleID {
     @try { CDWriteSync(CDMarkerPath(nil, bundleID), [NSString stringWithFormat:@"%@\n", stage ?: @"unknown"]); } @catch (NSException *e) { (void)e; }

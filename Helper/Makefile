@@ -4,7 +4,7 @@ ARCHS = arm64 arm64e
 include $(THEOS)/makefiles/common.mk
 
 TOOL_NAME = chessdad-helper
-chessdad-helper_FILES = ../src/helper/main.mm ../src/ios/CDAppDiscovery.mm ../src/ios/CDLogger.mm
+chessdad-helper_FILES = ../src/helper/main.mm ../src/ios/CDAppDiscovery.mm ../src/ios/CDLogger.mm ../src/ios/CDAppProfile.mm
 chessdad-helper_FRAMEWORKS = Foundation CoreFoundation
 chessdad-helper_INSTALL_PATH = /usr/libexec
 chessdad-helper_CCFLAGS = -std=c++17 -O2 -Wall -Wno-unused-function

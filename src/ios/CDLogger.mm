@@ -1,3 +1,21 @@
+
+#include <signal.h>
+#include <stdlib.h>
+
+void CDInstallAltStackForCurrentThread(void) {
+    stack_t current;
+    if (sigaltstack(NULL, &current) == 0 && !(current.ss_flags & SS_DISABLE) && current.ss_sp) return;
+    size_t size = 64 * 1024;
+    if (size < (size_t)MINSIGSTKSZ) size = (size_t)MINSIGSTKSZ;
+    void *mem = malloc(size);
+    if (!mem) return;
+    stack_t ss;
+    ss.ss_sp = mem;
+    ss.ss_size = size;
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) != 0) free(mem);
+}
+
 #import "CDAppProfile.h"
 #import "CDLogger.h"
 #include <fcntl.h>
@@ -255,11 +273,12 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
     gPrevExceptionHandler = NSGetUncaughtExceptionHandler();
     NSSetUncaughtExceptionHandler(&CDUncaughtExceptionHandler);
 
+    CDInstallAltStackForCurrentThread();
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = CDSignalCrashHandler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESETHAND;
+    sa.sa_flags = SA_RESETHAND | SA_ONSTACK;
     int sigs[] = { SIGSEGV, SIGBUS, SIGTRAP, SIGABRT, SIGILL, SIGFPE };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); ++i) {
         sigaction(sigs[i], &sa, NULL);

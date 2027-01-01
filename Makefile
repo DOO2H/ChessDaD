@@ -6,7 +6,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = ChessDaD
 
-ChessDaD_FILES = 	src/ios/Tweak.xm 	src/ios/CDPaths.mm src/ios/CDLogger.mm 	src/ios/CDScopeGuard.mm 	src/ios/CDConfig.mm 	src/ios/CDBoardCapture.mm 	src/ios/CDOverlayWindow.mm 	src/ios/CDController.mm src/ios/CDModelReader.mm src/ios/CDAppDiscovery.mm src/ios/CDWebCapture.mm src/ios/CDSafeSend.mm src/ios/CDAppProfile.mm 	src/core/CDChessEngineCore.cpp 	src/core/CDBoardRecognizer.cpp src/core/CDAdaptiveVision.cpp src/core/CDMoveList.cpp src/core/CDPositionTracker.cpp 	src/core/CDExplainer.cpp 	src/core/CDStockfishWrapper.cpp
+ChessDaD_FILES = 	src/ios/Tweak.xm 	src/ios/CDPaths.mm src/ios/CDLogger.mm 	src/ios/CDScopeGuard.mm 	src/ios/CDConfig.mm 	src/ios/CDBoardCapture.mm 	src/ios/CDOverlayWindow.mm 	src/ios/CDController.mm src/ios/CDModelReader.mm src/ios/CDAppDiscovery.mm src/ios/CDWebCapture.mm src/ios/CDSafeSend.mm src/ios/CDAppProfile.mm src/ios/CDWorkThread.mm 	src/core/CDChessEngineCore.cpp 	src/core/CDBoardRecognizer.cpp src/core/CDAdaptiveVision.cpp src/core/CDMoveList.cpp src/core/CDPositionTracker.cpp 	src/core/CDExplainer.cpp 	src/core/CDStockfishWrapper.cpp
 
 ChessDaD_CCFLAGS = -std=c++17 -O2 -Wall -Wno-unused-function -Isrc/core -Ithird_party/stockfish/src
 ChessDaD_CFLAGS = -fobjc-arc -Wall -Wno-unused-function -DDISABLE_ROOTLESS_COMPAT_WARNING -Isrc/core -Isrc/ios

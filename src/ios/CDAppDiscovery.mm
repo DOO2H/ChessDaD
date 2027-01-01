@@ -1,5 +1,7 @@
 #import "CDAppDiscovery.h"
 #include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/file.h>
@@ -67,6 +69,47 @@ static NSDictionary *ReadDict(NSString *path) {
         return [d isKindOfClass:[NSDictionary class]]?d:nil;
     } @catch(NSException *e) { (void)e; return nil; }
 }
+// When this process cannot read an app's Info.plist (sandbox/permissions), ask the root helper
+// to print it. Only used for the diagnostic inventory and discovery fallback.
+static NSDictionary *CDHelperReadInfo(NSString *appPath) {
+#ifdef __APPLE__
+    if(!appPath.length || getenv("CHESSDAD_IN_HELPER")) return nil;
+    NSString *helper = jbroot(@"/usr/libexec/chessdad-helper");
+    if(![[NSFileManager defaultManager] isExecutableFileAtPath:helper]) return nil;
+    int fds[2];
+    if(pipe(fds)!=0) return nil;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions,fds[1],STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&actions,fds[0]);
+    posix_spawn_file_actions_addclose(&actions,fds[1]);
+    char *argv[] = { (char *)helper.fileSystemRepresentation, (char *)"plist", (char *)appPath.fileSystemRepresentation, NULL };
+    char *env[] = { (char *)"PATH=/usr/bin:/bin", NULL };
+    pid_t pid=0;
+    int rc=posix_spawn(&pid, helper.fileSystemRepresentation, &actions, NULL, argv, env);
+    posix_spawn_file_actions_destroy(&actions);
+    close(fds[1]);
+    if(rc!=0){ close(fds[0]); return nil; }
+    NSMutableData *data=[NSMutableData data];
+    char buf[4096];
+    for(;;){
+        ssize_t n=read(fds[0],buf,sizeof(buf));
+        if(n<0&&errno==EINTR) continue;
+        if(n<=0) break;
+        if(data.length < 1024*1024) [data appendBytes:buf length:(NSUInteger)n];
+    }
+    close(fds[0]);
+    int status=0;
+    while(waitpid(pid,&status,0)<0){ if(errno!=EINTR) break; }
+    if(!data.length) return nil;
+    id obj=[NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
+    return [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
+#else
+    (void)appPath;
+    return nil;
+#endif
+}
+
 static BOOL Fail(NSString **error,NSString *message) {
     if(error)*error=message;
     return NO;
@@ -233,9 +276,7 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
         @"com.kingsofgames.chessuniverse",@"com.kingsofgames.chessuniverseplus",
         @"com.alienforcegames.chessfusionfree",@"com.netadapt.app.redhotpawn",
         @"com.gravity.tfa",
-        @"com.apple.springboard",@"com.apple.preferences",@"com.apple.backboardd",
-        @"com.apple.mediaserverd",@"com.apple.loginwindow",@"com.apple.purplebuddy",
-        @"com.apple.spotlight",@"com.apple.fieldtest",@"com.apple.diagnostics",
+        @"com.apple.preferences",
         @"com.doo2h.chessdad.disabled"
     ];
     if([exact containsObject:l])return YES;
@@ -381,6 +422,7 @@ static NSString *NormalizeAppPath(NSString *p) {
 - (void)addApp:(NSString *)app to:(NSMutableArray *)out seen:(NSMutableSet *)seen {
     app = NormalizeAppPath(app);
     NSDictionary *info=ReadDict([app stringByAppendingPathComponent:@"Info.plist"]);
+    if(!info) info=CDHelperReadInfo(app);
     if(!info)return;
     NSString *bid=S(info,@"CFBundleIdentifier");
     NSString *exe=S(info,@"CFBundleExecutable");
@@ -507,7 +549,10 @@ sortApps:
 }
 
 + (NSString *)hiddenReasonForAppAtPath:(NSString *)appPath info:(NSDictionary *)info {
-    if(![info isKindOfClass:[NSDictionary class]])return @"hidden: Info.plist missing or unreadable";
+    if(![info isKindOfClass:[NSDictionary class]]) {
+        info = CDHelperReadInfo(appPath);
+        if(![info isKindOfClass:[NSDictionary class]]) return @"hidden: Info.plist missing or unreadable (also unreadable via root helper)";
+    }
     NSString *bid=S(info,@"CFBundleIdentifier");
     NSString *exe=S(info,@"CFBundleExecutable");
     NSString *lp=[appPath isKindOfClass:[NSString class]]?appPath.lowercaseString:@"";
@@ -516,7 +561,8 @@ sortApps:
     if(!ValidBundleID(bid))return @"hidden: invalid CFBundleIdentifier (path characters)";
     NSString *l=bid.lowercaseString;
     if([l hasPrefix:@"com.chess."]||[l isEqualToString:@"com.chess.iphone"])return @"blocked: com.chess.* id";
-    if([CDAppDiscovery isBlockedBundleID:bid])return [NSString stringWithFormat:@"blocked: online/system bundle id %@",bid];
+    if([l isEqualToString:@"com.apple.preferences"])return @"excluded: ChessDaD settings live here";
+    if([CDAppDiscovery isBlockedBundleID:bid])return [NSString stringWithFormat:@"blocked: online bundle id %@",bid];
     if([CDAppDiscovery isBlockedBundleID:bid executable:exe])return [NSString stringWithFormat:@"blocked: online executable name %@",exe];
     if([info isKindOfClass:[NSDictionary class]]) {
         NSArray *blockedTokens=@[@"chesscom",@"com.chess.",@"chess.com",@"lichess",
@@ -567,7 +613,7 @@ sortApps:
         if(!reason && bid.length) {
             NSString *k=bid.lowercaseString;
             NSString *first=[firstPathByID objectForKey:k];
-            if(first && ![first isEqualToString:app]) reason=[NSString stringWithFormat:@"hidden: duplicate bundle id (already listed from %@)",first];
+            if(first && ![first isEqualToString:app]) reason=[NSString stringWithFormat:@"merged: same app also at %@",first];
             else if(!first) [firstPathByID setObject:app forKey:k];
         }
         if(!reason && ![visiblePaths containsObject:app]) reason=@"hidden: not in picker list (unknown)";

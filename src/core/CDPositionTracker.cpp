@@ -1,3 +1,4 @@
+#include <memory>
 #include "CDPositionTracker.hpp"
 #include <algorithm>
 #include <cmath>
@@ -141,7 +142,8 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
     if(calibration.calibrated) {
         rec=BoardRecognizer::recognizeBoard(im,rect,calibration);
         if(!AdaptiveVision::reliable(rec)) {
-            CalibrationData flipped=calibration;
+            auto flippedBuf=std::make_unique<CalibrationData>(calibration);
+            CalibrationData& flipped=*flippedBuf;
             flipped.whiteAtBottom=!flipped.whiteAtBottom;
             auto alt=BoardRecognizer::recognizeBoard(im,rect,flipped);
             if(AdaptiveVision::reliable(alt)) {
@@ -167,7 +169,9 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
         start=AdaptiveVision::looksLikeStart(im,rect,&white);
 
     if(start&&(!atStart_||force||!calibration.calibrated)) {
-        CalibrationData fresh=BoardRecognizer::calibrateFromStartPosition(im,rect,white);
+        auto freshBuf=std::make_unique<CalibrationData>();
+        BoardRecognizer::calibrateFromStartPositionInto(*freshBuf,im,rect,white);
+        CalibrationData& fresh=*freshBuf;
         auto check=BoardRecognizer::recognizeBoard(im,rect,fresh);
         if(AdaptiveVision::reliable(check)&&check.squares==initial) {
             calibration=std::move(fresh);

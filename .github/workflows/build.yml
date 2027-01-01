@@ -89,6 +89,14 @@ jobs:
           "$LIPO_BIN" -create "$OUT_DIR/libstockfish-arm64.a" "$OUT_DIR/libstockfish-arm64e.a" -output "$OUT_DIR/libstockfish.a"
           ls -lh "$OUT_DIR/libstockfish.a"
 
+      - name: Check core stack frames stay under 16 KB (iOS arm64)
+        run: |
+          set -e
+          export CXX_BIN="/opt/theos/toolchain/linux/iphone/bin/clang++"
+          export TARGET_FLAGS="-target arm64-apple-ios15.0"
+          export SDK_FLAGS="-isysroot /opt/theos/sdks/iPhoneOS16.5.sdk -miphoneos-version-min=15.0"
+          bash scripts/check_frame_sizes.sh
+
       - name: Build roothide (iphoneos-arm64e) & rootless (iphoneos-arm64) .deb packages
         env:
           THEOS: /opt/theos

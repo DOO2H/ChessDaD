@@ -1,3 +1,4 @@
+#include <memory>
 #include "CDAdaptiveVision.hpp"
 #include "CDChessEngineCore.hpp"
 #include <algorithm>
@@ -339,8 +340,11 @@ bool AdaptiveVision::looksLikeStart(const RGBImage& im,const BoardRect& r,bool* 
                                     float* confidence,const CalibrationData* previous) {
     if(confidence)*confidence=0;
     if(!im.valid()||!r.valid()||boardScore(im,r)<0.62f)return false;
-    std::array<VisualSquare,64> v{};
-    std::array<PieceMask,64> m{};
+    // Heap buffers: these are ~410 KB + ~26 KB and overflowed the 512 KB GCD worker stack on iOS (SIGBUS).
+    auto vBuf=std::make_unique<VisualSquare[]>(64);
+    auto mBuf=std::make_unique<PieceMask[]>(64);
+    VisualSquare* v=vBuf.get();
+    PieceMask* m=mBuf.get();
     for(int row=0;row<8;++row)for(int col=0;col<8;++col) {
         v[row*8+col]=visual(im,r,col,row);
         m[row*8+col]=fillMask(v[row*8+col]);
@@ -389,7 +393,9 @@ bool AdaptiveVision::looksLikeStart(const RGBImage& im,const BoardRect& r,bool* 
 
     bool resolved=false,white=true;
     if(previous&&previous->calibrated) {
-        CalibrationData a=*previous,b=*previous;
+        auto aBuf=std::make_unique<CalibrationData>(*previous);
+        auto bBuf=std::make_unique<CalibrationData>(*previous);
+        CalibrationData& a=*aBuf; CalibrationData& b=*bBuf;
         a.whiteAtBottom=true;b.whiteAtBottom=false;
         auto ra=BoardRecognizer::recognizeBoard(im,r,a);
         auto rb=BoardRecognizer::recognizeBoard(im,r,b);
@@ -407,7 +413,8 @@ bool AdaptiveVision::looksLikeStart(const RGBImage& im,const BoardRect& r,bool* 
 }
 
 AutoCalibration AdaptiveVision::autoCalibrate(const RGBImage& im,BoardRect hint,const CalibrationData* previous) {
-    AutoCalibration a;
+    auto aBuf=std::make_unique<AutoCalibration>();
+    AutoCalibration& a=*aBuf;
     a.rect=detect(im,hint);
     if(!a.rect.valid()) return a;
     a.detectedBoard=true;
@@ -416,7 +423,9 @@ AutoCalibration AdaptiveVision::autoCalibrate(const RGBImage& im,BoardRect hint,
     if(!looksLikeStart(im,a.rect,&white,&a.startConfidence,previous)) return a;
 
     // If the same templates still describe this board, retain them.
-    CalibrationData fresh=BoardRecognizer::calibrateFromStartPosition(im,a.rect,white);
+    auto freshBuf=std::make_unique<CalibrationData>();
+    BoardRecognizer::calibrateFromStartPositionInto(*freshBuf,im,a.rect,white);
+    CalibrationData& fresh=*freshBuf;
     auto rec=BoardRecognizer::recognizeBoard(im,a.rect,fresh);
     if(!reliable(rec)||rec.squares!=ChessBoard::startPosition().squares) return a;
     a.isStart=true;

@@ -132,7 +132,8 @@ static NSTimeInterval gLastSnapshotStart = 0;
         size_t W = (size_t)p.screenW, H = (size_t)p.screenH;
         out.width = (int)W; out.height = (int)H; out.channels = 4;
         out.data.assign(W * H * 4, 255); // white background
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) cs = CGColorSpaceCreateDeviceRGB();
         CGContextRef ctx = CGBitmapContextCreate(out.data.data(), W, H, 8, W * 4, cs,
                                                  kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
         CGColorSpaceRelease(cs);

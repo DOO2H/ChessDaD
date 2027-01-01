@@ -75,6 +75,25 @@
     return best;
 }
 
+
++ (chessdad::RGBImage)rgbaImageFromCGImage:(CGImageRef)image width:(int)width height:(int)height {
+    chessdad::RGBImage out;
+    if (!image || width < 1 || height < 1 || width > 4096 || height > 4096) return out;
+    out.width = width; out.height = height; out.channels = 4;
+    const size_t bytesPerRow = (size_t)width * 4; // explicit, no padding
+    out.data.assign(bytesPerRow * (size_t)height, 255);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef bmp = CGBitmapContextCreate(out.data.data(), (size_t)width, (size_t)height, 8, bytesPerRow, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!bmp) { return chessdad::RGBImage(); }
+    CGContextSetInterpolationQuality(bmp, kCGInterpolationMedium);
+    CGContextDrawImage(bmp, CGRectMake(0, 0, width, height), image);
+    CGContextRelease(bmp);
+    return out;
+}
+
 + (chessdad::RGBImage)captureWindowRGB:(UIWindow *)window {
     chessdad::RGBImage out;
     if (![NSThread isMainThread] || !window || window.hidden) return out;
@@ -110,22 +129,7 @@
     CGImageRef cgImg = snapshot.CGImage;
     if (!cgImg) return out;
 
-    out.width = W;
-    out.height = H;
-    out.channels = 4;
-    out.data.resize((size_t)W * (size_t)H * 4);
-
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef bmp = CGBitmapContextCreate(out.data.data(), W, H, 8, (size_t)W * 4, cs,
-                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(cs);
-    if (!bmp) {
-        out.data.clear();
-        out.width = out.height = 0;
-        return out;
-    }
-    CGContextDrawImage(bmp, CGRectMake(0, 0, W, H), cgImg);
-    CGContextRelease(bmp);
+    out = [self rgbaImageFromCGImage:cgImg width:W height:H];
     } @catch (NSException *e) {
         NSLog(@"[ChessDaD] captureWindowRGB exception guarded: %@", e);
         out.data.clear();

@@ -45,7 +45,7 @@ is_blocked_id() {
   is_valid_bundle_id "$1" || return 0
   L="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
   case "$L" in
-    com.chess.*|*chess.com*|*lichess*|*chess24*|*playmagnus*|*chesskingdom*|*socialchess*|*chessonline*|*chessfriends*|*chessuniverse*|*chessable*|*redhotpawn*|*com.woodchop.chess*|*com.hapticapps.chess*|*com.hapticapps.ctl*|*com.miniclip.chess*|*chessfusion*|*com.gravity.tfa*|com.apple.springboard|com.apple.preferences|com.apple.backboardd|com.apple.mediaserverd|com.apple.loginwindow|*com.doo2h.chessdad*)
+    com.chess.*|*chess.com*|*lichess*|*chess24*|*playmagnus*|*chesskingdom*|*socialchess*|*chessonline*|*chessfriends*|*chessuniverse*|*chessable*|*redhotpawn*|*com.woodchop.chess*|*com.hapticapps.chess*|*com.hapticapps.ctl*|*com.miniclip.chess*|*chessfusion*|*com.gravity.tfa*|com.apple.preferences|*com.doo2h.chessdad*)
       return 0
       ;;
   esac

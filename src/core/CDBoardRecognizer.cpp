@@ -1,3 +1,4 @@
+#include <memory>
 #include "CDBoardRecognizer.hpp"
 #include "CDChessEngineCore.hpp"
 #include <algorithm>
@@ -384,9 +385,26 @@ SquarePatch BoardRecognizer::extractSquarePatch(const RGBImage& img, const Board
 }
 
 CalibrationData BoardRecognizer::calibrateFromStartPosition(const RGBImage& img, const BoardRect& rect, bool whiteAtBottom) {
-    CalibrationData cal;
+    auto heap = std::make_unique<CalibrationData>();
+    calibrateFromStartPositionInto(*heap, img, rect, whiteAtBottom);
+    return std::move(*heap);
+}
+
+void BoardRecognizer::calibrateFromStartPositionInto(CalibrationData& cal, const RGBImage& img, const BoardRect& rect, bool whiteAtBottom) {
+    // Clear in place. Aggregate assignment materializes a ~166 KB temporary, and
+    // AddressSanitizer keeps that temporary on the stack (~187 KB frame).
+    for (auto& piece : cal.templates) {
+        for (auto& patch : piece) {
+            patch.rgb.fill(0.f);
+            patch.grad.fill(0.f);
+            patch.meanLuma = 0.f;
+            patch.gradEnergy = 0.f;
+        }
+    }
+    for (auto& piece : cal.hasTemplate) piece.fill(false);
+    cal.calibrated = false;
     cal.whiteAtBottom = whiteAtBottom;
-    if (!img.valid() || !rect.valid()) return cal;
+    if (!img.valid() || !rect.valid()) return;
 
     ChessBoard start = ChessBoard::startPosition();
     std::array<std::array<int, 2>, 13> counts{};
@@ -434,7 +452,7 @@ CalibrationData BoardRecognizer::calibrateFromStartPosition(const RGBImage& img,
     }
 
     cal.calibrated = cal.hasTemplate[0][0] && cal.hasTemplate[0][1];
-    return cal;
+    return;
 }
 
 RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const BoardRect& rect, const CalibrationData& cal) {
@@ -446,7 +464,8 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
         for (int f = 0; f < 8; ++f) {
             int sq = makeSquare(f, r);
             int sc = isLightSquare(f, r) ? 1 : 0;
-            SquarePatch obs = extractSquarePatch(img, rect, f, r, cal.whiteAtBottom);
+            auto obsBuf = std::make_unique<SquarePatch>(extractSquarePatch(img, rect, f, r, cal.whiteAtBottom));
+            const SquarePatch& obs = *obsBuf;
 
             float bestScore = -1e9f;
             float secondScore = -1e9f;
@@ -463,7 +482,8 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                     } else {
                         const auto& empty=cal.templates[0][sc];
                         PatchRGB learned=patchBorderColour(empty);
-                        SquarePatch adjusted=normalizeHighlightedPatch(cal.templates[pi][sc],learned,observedBg,.16f);
+                        auto adjustedBuf=std::make_unique<SquarePatch>(normalizeHighlightedPatch(cal.templates[pi][sc],learned,observedBg,.16f));
+                        const SquarePatch& adjusted=*adjustedBuf;
                         score=patchMatchScore(patch,adjusted,pi);
                     }
                     if(score>best) {
@@ -482,7 +502,8 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                    plausibleEmptyColour(obs,cal.templates[0][sc])) {
                     float originalBest=bestScore,originalSecond=secondScore;
                     int originalPiece=bestPiece;
-                    SquarePatch normalized=normalizeHighlightedPatch(obs,observedBg,learnedBg,.16f);
+                    auto normalizedBuf=std::make_unique<SquarePatch>(normalizeHighlightedPatch(obs,observedBg,learnedBg,.16f));
+                    const SquarePatch& normalized=*normalizedBuf;
                     classify(normalized,false,unused);
 
                     // Also render learned templates onto the highlighted background.

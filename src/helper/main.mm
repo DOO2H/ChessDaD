@@ -1,3 +1,4 @@
+#include <string.h>
 #import "../ios/CDAppDiscovery.h"
 #import "../ios/CDLogger.h"
 #include <stdio.h>
@@ -99,7 +100,19 @@ static int StopApp(NSDictionary *app) {
 }
 
 int main(int argc,char **argv) {
+    setenv("CHESSDAD_IN_HELPER","1",1);
  @autoreleasepool {
+    if(argc==3 && strcmp(argv[1],"plist")==0) {
+        // Print an app bundle's Info.plist (XML) for callers that cannot read it themselves.
+        NSString *app=[NSString stringWithUTF8String:argv[2]];
+        NSString *plist=[app hasSuffix:@".plist"] ? app : [app stringByAppendingPathComponent:@"Info.plist"];
+        NSDictionary *d=[NSDictionary dictionaryWithContentsOfFile:plist];
+        if(!d) return 1;
+        NSData *data=[NSPropertyListSerialization dataWithPropertyList:d format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+        if(!data) return 1;
+        fwrite(data.bytes,1,data.length,stdout);
+        return 0;
+    }
     if(argc<2) {
         fprintf(stderr,"Usage: chessdad-helper auto|reset|resolve|list|select <bundle-id>|stop <bundle-id>\n");
         return 2;

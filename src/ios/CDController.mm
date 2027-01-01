@@ -9,6 +9,7 @@
 #import "CDAppProfile.h"
 #import "CDWebCapture.h"
 #import "CDSafeSend.h"
+#import "CDWorkThread.h"
 #import <Vision/Vision.h>
 
 #include "../core/CDChessEngineCore.hpp"
@@ -64,8 +65,8 @@ using namespace chessdad;
 }
 @property (nonatomic, strong) CDModelReader *modelReader;
 @property (nonatomic, strong) CDOverlayWindow *overlay;
-@property (nonatomic, strong) dispatch_queue_t visionQueue;
-@property (nonatomic, strong) dispatch_queue_t engineQueue;
+@property (nonatomic, strong) CDWorkThread *visionQueue;
+@property (nonatomic, strong) CDWorkThread *engineQueue;
 @property (nonatomic, strong) NSTimer *pollTimer;
 @property (nonatomic, assign) BOOL started;
 @property (nonatomic, assign) BOOL capturePending;
@@ -227,8 +228,8 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
 
 - (instancetype)init {
     if ((self = [super init])) {
-        _visionQueue = dispatch_queue_create("com.doo2h.chessdad.vision", DISPATCH_QUEUE_SERIAL);
-        _engineQueue = dispatch_queue_create("com.doo2h.chessdad.engine", DISPATCH_QUEUE_SERIAL);
+        _visionQueue = [[CDWorkThread alloc] initWithName:@"com.doo2h.chessdad.vision" stackSize:8 * 1024 * 1024];
+        _engineQueue = [[CDWorkThread alloc] initWithName:@"com.doo2h.chessdad.engine" stackSize:8 * 1024 * 1024];
         _currentBoard = ChessBoard::startPosition();
         _analysisSeq.store(0);
         _selectedFromSq = -1;
@@ -328,7 +329,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     [CDLogger markStageInProgress:@"engine.init" bundleID:NSBundle.mainBundle.bundleIdentifier ?: @"unknown"];
     CDLogBreadcrumb(@"engine.init.begin");
     CDLog(@"ENGINE", @"Starting lazy Stockfish 19 + NNUE init after board detection");
-    dispatch_async(self.engineQueue, ^{
+    [self.engineQueue async:^{
         if (self->_engineReady.load() && self->_engine && self->_engine->isInitialized()) {
             self->_engineInitInFlight.store(false);
             return;
@@ -344,11 +345,11 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         if (ready) {
             CDLog(@"ENGINE", @"Stockfish 19 + NNUE initialized OK (%@)", nnue ?: @"nil");
             self.engineErrorMessage = nil;
-            dispatch_async(self.visionQueue, ^{
+            [self.visionQueue async:^{
                 if (self->_hasValidBoard.load() && !self->_suspended.load()) {
                     [self triggerAnalysisForCurrentBoard];
                 }
-            });
+            }];
         } else {
             std::string err = self->_engine ? self->_engine->lastError() : "Engine init failed";
             NSString *msg = [NSString stringWithUTF8String:err.c_str()] ?: @"NNUE load failed";
@@ -365,7 +366,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
                 });
             }
         }
-    });
+    }];
 }
 
 - (void)attachOverlayWindow {
@@ -784,7 +785,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     _pendingStages.store(1);
     [CDLogger markStageInProgress:@"capture.vision.detect" bundleID:guardBid];
 
-    dispatch_async(self.visionQueue, ^{
+    [self.visionQueue async:^{
         if(self->_scopeEpoch.load()!=epoch||self->_suspended.load()) {
             self->_visionBusy.store(false);
             if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
@@ -897,7 +898,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             self->_lastOppMove.reset();
             if(self->_engineReady.load()) {
                 self->_engine->stop();
-                dispatch_async(self.engineQueue, ^{ if(self->_engine)self->_engine->newGame(); });
+                [self.engineQueue async:^{ if(self->_engine)self->_engine->newGame(); }];
             }
             dispatch_async(dispatch_get_main_queue(), ^{[self.overlay hideBlunderWarning];});
         } else if(!result.moves.empty()) {
@@ -917,7 +918,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         if(result.changed||force||refresh)[self triggerAnalysisForCurrentBoard];
         self->_visionBusy.store(false);
         if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
-    });
+    }];
 }
 
 #pragma mark - Stockfish 19 Analysis
@@ -940,7 +941,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     EngineConfig eCfg = [cfg toEngineConfigApplyingThermalCap:YES];
 
     _engine->stop();
-    dispatch_async(self.engineQueue, ^{
+    [self.engineQueue async:^{
         if (self->_analysisSeq.load() != seq) return;
         AnalysisResult res = self->_engine->analyzePosition(fen, eCfg, ^(const AnalysisResult& prog) {
             if (self->_analysisSeq.load() != seq) return;
@@ -958,7 +959,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
             if(self->_analysisSeq.load()!=seq||!self->_hasValidBoard.load())return;
             [self.overlay updateAnalysis:res board:boardSnap explanation:finalExp config:cfg];
         });
-    });
+    }];
 }
 
 #pragma mark - Pre-Move & Post-Move Blunder Warning
@@ -1029,7 +1030,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     std::string fen = b.toFEN();
     std::string candUCI = cand.toUCI();
     BlunderThresholds thresh = [cfg toBlunderThresholds];
-    dispatch_async(self.engineQueue, ^{
+    [self.engineQueue async:^{
         if (!self->_engine || !self->_engine->isInitialized()) return;
         auto candLine = self->_engine->evaluateCandidateMove(fen, candUCI, 150);
         if (!candLine) return;
@@ -1037,7 +1038,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self.overlay showBlunderWarning:w config:cfg];
         });
-    });
+    }];
 }
 
 - (void)checkPostMoveBlunder:(const ChessBoard &)boardBefore playedMove:(const Move &)played {
@@ -1051,7 +1052,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
     BlunderThresholds thresh = [cfg toBlunderThresholds];
     ChessBoard bCopy = boardBefore;
     Move mCopy = played;
-    dispatch_async(self.engineQueue, ^{
+    [self.engineQueue async:^{
         if (!self->_engine || !self->_engine->isInitialized()) return;
         auto candLine = self->_engine->evaluateCandidateMove(fen, uci, 160);
         if (!candLine) return;
@@ -1061,7 +1062,7 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
                 [self.overlay showBlunderWarning:w config:cfg];
             });
         }
-    });
+    }];
 }
 
 
@@ -1191,18 +1192,18 @@ void CDCollectController(UIViewController *vc,NSMutableArray *roots,int depth) {
         [self startHeartbeatTimer];
         [self performCaptureCycle];
     });
-    dispatch_async(self.visionQueue, ^{
+    [self.visionQueue async:^{
         if (self->_hasValidBoard.load()) {
             [self triggerAnalysisForCurrentBoard];
         }
-    });
+    }];
 }
 
 - (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom {
     // The visible board remains authoritative; refresh it using the requested orientation as a starting point.
-    dispatch_async(self.visionQueue, ^{
+    [self.visionQueue async:^{
         self->_tracker.calibration.whiteAtBottom=whiteAtBottom;
-    });
+    }];
     [self scheduleDebouncedCapture:0.05];
 }
 

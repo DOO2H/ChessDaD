@@ -70,6 +70,8 @@ public:
     // Calibrate all 13 piece classes x 2 square colors from a screenshot of the standard starting position.
     // Synthesizes opposite-color square templates via background-subtraction compositing for K/Q/single-color pieces.
     static CalibrationData calibrateFromStartPosition(const RGBImage& img, const BoardRect& rect, bool whiteAtBottom);
+    // Same result written straight into caller-owned (heap) storage, so no ~167 KB CalibrationData temporary sits on the stack.
+    static void calibrateFromStartPositionInto(CalibrationData& out, const RGBImage& img, const BoardRect& rect, bool whiteAtBottom);
 
     // Recognize all 64 squares using calibrated templates (hybrid RGB + tint-invariant gradient ZNCC)
     static RecognitionOutput recognizeBoard(const RGBImage& img, const BoardRect& rect, const CalibrationData& cal);

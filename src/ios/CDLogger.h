@@ -1,6 +1,8 @@
 #pragma once
 #import <Foundation/Foundation.h>
 
+void CDInstallAltStackForCurrentThread(void);
+
 @interface CDLogger : NSObject
 
 + (void)logWithJailbreakRoot:(NSString *)jbRoot tag:(NSString *)tag message:(NSString *)message;

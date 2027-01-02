@@ -623,8 +623,8 @@ using namespace chessdad;
 @property (nonatomic, strong) UISwitch *enableSwitch;
 @property (nonatomic, strong) UILabel *menuStatusLabel;
 @property (nonatomic, strong) UIButton *showHintsButton;
-@property (nonatomic, strong) UIButton *copyFENButton;
-@property (nonatomic, strong) UIButton *copyPGNButton;
+@property (nonatomic, strong) UIButton *fenCopyButton;
+@property (nonatomic, strong) UIButton *pgnCopyButton;
 @property (nonatomic, strong) UILabel *quickTipLabel;
 @property (nonatomic, strong) UIButton *profileBlitzBtn;
 @property (nonatomic, strong) UIButton *profileRapidBtn;
@@ -1039,10 +1039,10 @@ using namespace chessdad;
     y += 40.0;
 
     CGFloat copyW = (cardW - 38.0) / 2.0;
-    self.copyFENButton = [self makeActionButton:ar ? @"📋 نسخ FEN" : @"📋 Copy FEN" frame:CGRectMake(16, y, copyW, 30) action:@selector(onCopyFENTap)];
-    self.copyPGNButton = [self makeActionButton:ar ? @"📜 نسخ PGN" : @"📜 Copy PGN" frame:CGRectMake(22 + copyW, y, copyW, 30) action:@selector(onCopyPGNTap)];
-    [cv addSubview:self.copyFENButton];
-    [cv addSubview:self.copyPGNButton];
+    self.fenCopyButton = [self makeActionButton:ar ? @"📋 نسخ FEN" : @"📋 Copy FEN" frame:CGRectMake(16, y, copyW, 30) action:@selector(onCopyFENTap)];
+    self.pgnCopyButton = [self makeActionButton:ar ? @"📜 نسخ PGN" : @"📜 Copy PGN" frame:CGRectMake(22 + copyW, y, copyW, 30) action:@selector(onCopyPGNTap)];
+    [cv addSubview:self.fenCopyButton];
+    [cv addSubview:self.pgnCopyButton];
     y += 33.0;
 
     self.quickTipLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 13)];
@@ -1367,8 +1367,8 @@ using namespace chessdad;
     BOOL ar = (lang == 0);
     self.menuTitleLabel.text = ar ? @"♞ ChessDaD — تحكم مباشر" : @"♞ ChessDaD — Live Controls";
     [self.showHintsButton setTitle:ar ? @"⚡ إظهار / تحديث التلميحات" : @"⚡ Show / Refresh Hints" forState:UIControlStateNormal];
-    [self.copyFENButton setTitle:ar ? @"📋 نسخ FEN" : @"📋 Copy FEN" forState:UIControlStateNormal];
-    [self.copyPGNButton setTitle:ar ? @"📜 نسخ PGN" : @"📜 Copy PGN" forState:UIControlStateNormal];
+    [self.fenCopyButton setTitle:ar ? @"📋 نسخ FEN" : @"📋 Copy FEN" forState:UIControlStateNormal];
+    [self.pgnCopyButton setTitle:ar ? @"📜 نسخ PGN" : @"📜 Copy PGN" forState:UIControlStateNormal];
     self.quickTipLabel.text = ar ? @"تلميح: اضغط مطوّلاً على زر ♞ لإظهار التلميحات فوراً" : @"Tip: long-press ♞ anytime to restore hints";
     [self.profileBlitzBtn setTitle:ar ? @"⚡ بليتز" : @"⚡ Blitz" forState:UIControlStateNormal];
     [self.profileRapidBtn setTitle:ar ? @"🎯 رابيد" : @"🎯 Rapid" forState:UIControlStateNormal];
@@ -1706,7 +1706,7 @@ using namespace chessdad;
         UIColor *btnBg = [accent colorWithAlphaComponent:0.20];
         UIColor *btnBorder = [accent colorWithAlphaComponent:0.58];
         NSArray<UIButton *> *styledBtns = @[
-            self.copyFENButton ?: [UIButton new], self.copyPGNButton ?: [UIButton new],
+            self.fenCopyButton ?: [UIButton new], self.pgnCopyButton ?: [UIButton new],
             self.profileBlitzBtn ?: [UIButton new], self.profileRapidBtn ?: [UIButton new], self.profileCoachBtn ?: [UIButton new],
             self.orientButton ?: [UIButton new], self.calibrateButton ?: [UIButton new], self.resyncButton ?: [UIButton new]
         ];

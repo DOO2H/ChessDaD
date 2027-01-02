@@ -396,7 +396,8 @@ std::string ChessBoard::moveToSAN(const Move& m) const {
     } else {
         if (pt != PieceType::Pawn) {
             static constexpr char kP[] = " PNBRQK";
-            san.push_back(kP[static_cast<uint8_t>(pt)]);
+            uint8_t ptIdx = static_cast<uint8_t>(pt);
+            if (ptIdx >= 1 && ptIdx <= 6) san.push_back(kP[ptIdx]);
             auto legal = generateLegalMoves();
             bool sameFile = false, sameRank = false, ambig = false;
             for (const auto& o : legal) {
@@ -418,8 +419,11 @@ std::string ChessBoard::moveToSAN(const Move& m) const {
         san += squareToStr(m.to);
         if (m.promotion != PieceType::None) {
             static constexpr char kP[] = " PNBRQK";
-            san.push_back('=');
-            san.push_back(kP[static_cast<uint8_t>(m.promotion)]);
+            uint8_t prIdx = static_cast<uint8_t>(m.promotion);
+            if (prIdx >= 1 && prIdx <= 6) {
+                san.push_back('=');
+                san.push_back(kP[prIdx]);
+            }
         }
     }
 

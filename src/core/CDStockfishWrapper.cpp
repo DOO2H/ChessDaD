@@ -104,6 +104,7 @@ struct StockfishWrapper::Impl {
     // True only between go() and wait_for_search_finished(). stop() from the
     // capture thread must not touch the engine while callbacks are being installed.
     std::atomic<bool>                  searching{false};
+    std::atomic<bool>                  stopRequested{false};
     std::atomic<bool>                  initialized{false};
     std::atomic<bool>                  networkVerified{false};
     EngineConfig                       lastCfg{};
@@ -324,7 +325,9 @@ void StockfishWrapper::applyConfig(const EngineConfig& cfg) {
 }
 
 void StockfishWrapper::stop() {
-    if (!impl_ || !impl_->searching.load(std::memory_order_acquire)) return;
+    if (!impl_) return;
+    impl_->stopRequested.store(true, std::memory_order_release);
+    if (!impl_->searching.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> slock(impl_->stopMtx);
     if (impl_->engine && impl_->searching.load(std::memory_order_acquire)) {
         impl_->engine->stop();
@@ -333,6 +336,7 @@ void StockfishWrapper::stop() {
 
 void StockfishWrapper::newGame() {
     if (!impl_) return;
+    impl_->stopRequested.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(impl_->mtx);
     if (impl_->engine) {
         impl_->engine->stop();
@@ -346,11 +350,13 @@ AnalysisResult StockfishWrapper::analyzePosition(const std::string& fen,
                                                  std::function<void(const AnalysisResult&)> onProgressiveUpdate) {
     AnalysisResult result;
     result.fen = fen;
-    if (!isInitialized() || !hasValidNetwork()) return result;
+    if (fen.empty() || !isInitialized() || !hasValidNetwork()) return result;
 
     try {
+        impl_->stopRequested.store(false, std::memory_order_release);
         auto t0 = std::chrono::steady_clock::now();
         applyConfig(cfg);
+        if (impl_->stopRequested.load(std::memory_order_acquire)) return result;
 
         std::mutex cbMtx;
         std::map<int, PVLine> pvMap;
@@ -394,6 +400,7 @@ AnalysisResult StockfishWrapper::analyzePosition(const std::string& fen,
             // (errors, options). Holding it for the whole search freezes the app.
             std::lock_guard<std::mutex> lock(impl_->mtx);
             if (!impl_->engine || !impl_->networkVerified.load(std::memory_order_acquire)) return result;
+            if (impl_->stopRequested.load(std::memory_order_acquire)) return result;
 
             enginePtr = impl_->engine.get();
             enginePtr->stop();
@@ -404,55 +411,69 @@ AnalysisResult StockfishWrapper::analyzePosition(const std::string& fen,
 
             guard.armed = true;
             enginePtr->set_on_update_full([&](const Stockfish::Engine::InfoFull& info) {
-                PVLine line;
-                line.multipv = static_cast<int>(info.multiPV);
-                line.depth   = info.depth;
-                parseFormattedScore(Stockfish::UCIEngine::format_score(info.score), line);
+                try {
+                    if (impl_->stopRequested.load(std::memory_order_acquire)) return;
+                    PVLine line;
+                    line.multipv = static_cast<int>(info.multiPV);
+                    line.depth   = info.depth;
+                    parseFormattedScore(Stockfish::UCIEngine::format_score(info.score), line);
 
-                std::istringstream pvs(std::string(info.pv));
-                std::string mv;
-                while (pvs >> mv) line.uciMoves.push_back(mv);
+                    std::istringstream pvs(std::string(info.pv));
+                    std::string mv;
+                    while (pvs >> mv) line.uciMoves.push_back(mv);
 
-                AnalysisResult snap;
-                bool shouldEmit = false;
-                {
-                    std::lock_guard<std::mutex> lk(cbMtx);
-                    pvMap[line.multipv] = line;
-                    if (info.depth > maxDepthSeen) maxDepthSeen = info.depth;
+                    AnalysisResult snap;
+                    bool shouldEmit = false;
+                    {
+                        std::lock_guard<std::mutex> lk(cbMtx);
+                        pvMap[line.multipv] = line;
+                        if (info.depth > maxDepthSeen) maxDepthSeen = info.depth;
 
-                    // Paint the best move on the first ply, then replace it when the move changes.
-                    if (onProgressiveUpdate && info.depth >= 1 && !pvMap.empty() && pvMap.count(1)) {
-                        auto now = std::chrono::steady_clock::now();
-                        bool fullBatch = ((int)pvMap.size() >= targetMultiPV && line.multipv == targetMultiPV);
-                        std::string nowMove = pvMap[1].bestMove();
-                        bool moveChanged = !lastEmitMove.empty() && nowMove != lastEmitMove;
-                        bool firstReady = (lastEmitDepth == 0);
-                        auto msSinceLast = (lastEmitTime == std::chrono::steady_clock::time_point::min())
-                            ? 1000LL
-                            : std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEmitTime).count();
-                        if (firstReady || moveChanged || (fullBatch && info.depth > lastEmitDepth && msSinceLast >= 90)) {
-                            snap.fen = fen;
-                            snap.depth = maxDepthSeen;
-                            for (const auto& [k, v] : pvMap) snap.lines.push_back(v);
-                            sortLines(snap.lines);
-                            if (!snap.lines.empty()) snap.bestMoveUCI = snap.lines[0].bestMove();
-                            lastEmitTime = now;
-                            lastEmitDepth = info.depth;
-                            lastEmitMove = snap.bestMoveUCI;
-                            shouldEmit = true;
+                        // Paint the best move on the first ply, then replace it when the move changes.
+                        if (onProgressiveUpdate && info.depth >= 1 && !pvMap.empty() && pvMap.count(1)) {
+                            auto now = std::chrono::steady_clock::now();
+                            bool fullBatch = ((int)pvMap.size() >= targetMultiPV && line.multipv == targetMultiPV);
+                            std::string nowMove = pvMap[1].bestMove();
+                            bool moveChanged = !lastEmitMove.empty() && nowMove != lastEmitMove;
+                            bool firstReady = (lastEmitDepth == 0);
+                            auto msSinceLast = (lastEmitTime == std::chrono::steady_clock::time_point::min())
+                                ? 1000LL
+                                : std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEmitTime).count();
+                            if (firstReady || moveChanged || (fullBatch && info.depth > lastEmitDepth && msSinceLast >= 90)) {
+                                snap.fen = fen;
+                                snap.depth = maxDepthSeen;
+                                for (const auto& [k, v] : pvMap) snap.lines.push_back(v);
+                                sortLines(snap.lines);
+                                if (!snap.lines.empty()) snap.bestMoveUCI = snap.lines[0].bestMove();
+                                lastEmitTime = now;
+                                lastEmitDepth = info.depth;
+                                lastEmitMove = snap.bestMoveUCI;
+                                shouldEmit = true;
+                            }
                         }
                     }
-                }
-                if (shouldEmit) {
-                    onProgressiveUpdate(snap);
+                    if (shouldEmit && !impl_->stopRequested.load(std::memory_order_acquire)) {
+                        onProgressiveUpdate(snap);
+                    }
+                } catch (...) {
+                    // Never allow an exception to escape into Stockfish's std::thread (calls std::terminate -> SIGABRT).
                 }
             });
 
             enginePtr->set_on_bestmove([&](std::string_view bm, std::string_view ponder) {
-                std::lock_guard<std::mutex> lk(cbMtx);
-                result.bestMoveUCI = std::string(bm);
-                if (ponder != "(none)") result.ponderUCI = std::string(ponder);
+                try {
+                    std::lock_guard<std::mutex> lk(cbMtx);
+                    result.bestMoveUCI = std::string(bm);
+                    if (ponder != "(none)") result.ponderUCI = std::string(ponder);
+                } catch (...) {
+                }
             });
+            if (impl_->stopRequested.load(std::memory_order_acquire)) {
+                enginePtr->set_on_update_full([](const auto&) {});
+                enginePtr->set_on_bestmove([](std::string_view, std::string_view) {});
+                guard.armed = false;
+                return result;
+            }
             impl_->searching.store(true, std::memory_order_release);
         }
 
@@ -498,11 +519,18 @@ AnalysisResult StockfishWrapper::analyzePosition(const std::string& fen,
 std::optional<PVLine> StockfishWrapper::evaluateCandidateMove(const std::string& fen,
                                                               const std::string& candidateUCI,
                                                               int moveTimeMs) {
-    if (!isInitialized() || !hasValidNetwork() || candidateUCI.size() < 4) return std::nullopt;
+    if (fen.empty() || !isInitialized() || !hasValidNetwork() || candidateUCI.size() < 4 || candidateUCI.size() > 5) return std::nullopt;
+    auto isFile = [](char c) { return c >= 'a' && c <= 'h'; };
+    auto isRank = [](char c) { return c >= '1' && c <= '8'; };
+    if (!isFile(candidateUCI[0]) || !isRank(candidateUCI[1]) || !isFile(candidateUCI[2]) || !isRank(candidateUCI[3])) {
+        return std::nullopt;
+    }
 
     try {
+        impl_->stopRequested.store(false, std::memory_order_release);
         std::lock_guard<std::mutex> lock(impl_->mtx);
         if (!impl_->engine || !impl_->networkVerified.load(std::memory_order_acquire)) return std::nullopt;
+        if (impl_->stopRequested.load(std::memory_order_acquire)) return std::nullopt;
 
         impl_->engine->stop();
         impl_->engine->wait_for_search_finished();
@@ -535,15 +563,18 @@ std::optional<PVLine> StockfishWrapper::evaluateCandidateMove(const std::string&
         } guard{impl_.get()};
 
         impl_->engine->set_on_update_full([&](const Stockfish::Engine::InfoFull& info) {
-            PVLine line;
-            line.multipv = 1;
-            line.depth   = info.depth;
-            parseFormattedScore(Stockfish::UCIEngine::format_score(info.score), line);
-            std::istringstream pvs(std::string(info.pv));
-            std::string mv;
-            while (pvs >> mv) line.uciMoves.push_back(mv);
-            std::lock_guard<std::mutex> lk(cbMtx);
-            out = line;
+            try {
+                PVLine line;
+                line.multipv = 1;
+                line.depth   = info.depth;
+                parseFormattedScore(Stockfish::UCIEngine::format_score(info.score), line);
+                std::istringstream pvs(std::string(info.pv));
+                std::string mv;
+                while (pvs >> mv) line.uciMoves.push_back(mv);
+                std::lock_guard<std::mutex> lk(cbMtx);
+                out = line;
+            } catch (...) {
+            }
         });
         impl_->engine->set_on_bestmove([](std::string_view, std::string_view) {});
 
@@ -552,6 +583,7 @@ std::optional<PVLine> StockfishWrapper::evaluateCandidateMove(const std::string&
         limits.movetime  = std::clamp(moveTimeMs, 50, 1500);
         limits.searchmoves.push_back(candidateUCI);
 
+        if (impl_->stopRequested.load(std::memory_order_acquire)) return std::nullopt;
         impl_->searching.store(true, std::memory_order_release);
         impl_->engine->go(limits);
         impl_->engine->wait_for_search_finished();

@@ -414,9 +414,15 @@ using namespace chessdad;
 }
 
 - (void)drawRect:(CGRect)rect {
-    if (!_hasAnalysis || CGRectIsEmpty(self.boardFrame) || !self.config.enabled) return;
+    if (!_hasAnalysis || !self.config || !self.config.enabled) return;
+    if (CGRectIsEmpty(self.boardFrame) || CGRectIsNull(self.boardFrame)) return;
+    if (!std::isfinite(self.boardFrame.origin.x) || !std::isfinite(self.boardFrame.origin.y) ||
+        !std::isfinite(self.boardFrame.size.width) || !std::isfinite(self.boardFrame.size.height) ||
+        self.boardFrame.size.width < 64.0 || self.boardFrame.size.height < 64.0) return;
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
+    try {
+    @try {
 
     [self drawEvalBar:ctx];
 
@@ -465,6 +471,11 @@ using namespace chessdad;
                 sim = sim.applyMove(*mk);
             }
         }
+    }
+    } @catch (NSException *e) {
+        (void)e;
+    }
+    } catch (...) {
     }
 }
 
@@ -1332,6 +1343,7 @@ using namespace chessdad;
     self.waitingMode = NO;
     self.lastRenderKey = nil;
     self.boardView->_hasAnalysis = NO;
+    self.boardView->_analysis = AnalysisResult{};
     [self.boardView setNeedsDisplay];
     self.explainPanel.hidden = YES;
     [self hideBlunderWarning];

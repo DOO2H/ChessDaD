@@ -292,7 +292,7 @@ MoveExplanation MoveExplainer::explainMove(const ChessBoard& boardBefore,
 
     // Fork
     std::vector<int> forked;
-    if (detectsFork(boardBefore, m, &forked)) {
+    if (detectsFork(boardBefore, m, &forked) && forked.size() >= 2) {
         addReason(TacticalTag::Fork,
                   "شوكة مزدوجة (Fork): تهاجم قطعتين للخصم في وقت واحد (" + squareToStr(forked[0]) + " و " + squareToStr(forked[1]) + ").",
                   "Double attack (Fork): attacks two enemy targets simultaneously (" + squareToStr(forked[0]) + " and " + squareToStr(forked[1]) + ").");
@@ -300,7 +300,7 @@ MoveExplanation MoveExplainer::explainMove(const ChessBoard& boardBefore,
 
     // Pin
     int pinnedSq = -1;
-    if (detectsPin(boardBefore, m, &pinnedSq)) {
+    if (detectsPin(boardBefore, m, &pinnedSq) && pinnedSq >= 0 && pinnedSq < 64) {
         addReason(TacticalTag::Pin,
                   "تثبيت (Pin): تثبّت " + pieceName(pieceType(after.at(pinnedSq)), Language::Arabic) + " الخصم على " + squareToStr(pinnedSq) + " أمام ملكه.",
                   "Pin: pins the enemy " + pieceName(pieceType(after.at(pinnedSq)), Language::English) + " on " + squareToStr(pinnedSq) + " to their king.");
@@ -308,7 +308,7 @@ MoveExplanation MoveExplainer::explainMove(const ChessBoard& boardBefore,
 
     // Skewer
     int skFront = -1, skBack = -1;
-    if (detectsSkewer(boardBefore, m, &skFront, &skBack)) {
+    if (detectsSkewer(boardBefore, m, &skFront, &skBack) && skFront >= 0 && skBack >= 0) {
         addReason(TacticalTag::Skewer,
                   "سيخ (Skewer): تهاجم قطعة ثمينة على " + squareToStr(skFront) + " وخلفها قطعة أخرى على " + squareToStr(skBack) + ".",
                   "Skewer: attacks a high-value piece on " + squareToStr(skFront) + " with another piece behind it on " + squareToStr(skBack) + ".");
@@ -316,7 +316,7 @@ MoveExplanation MoveExplainer::explainMove(const ChessBoard& boardBefore,
 
     // Discovered Attack
     int discTarget = -1;
-    if (detectsDiscoveredAttack(boardBefore, m, &discTarget)) {
+    if (detectsDiscoveredAttack(boardBefore, m, &discTarget) && discTarget >= 0 && discTarget < 64) {
         addReason(TacticalTag::DiscoveredAttack,
                   "هجوم مكشوف (Discovered Attack): تفتح الطريق لقطعة خلفية لتهاجم " + pieceName(pieceType(after.at(discTarget)), Language::Arabic) + " على " + squareToStr(discTarget) + ".",
                   "Discovered attack: uncovers a slider attacking the enemy " + pieceName(pieceType(after.at(discTarget)), Language::English) + " on " + squareToStr(discTarget) + ".");

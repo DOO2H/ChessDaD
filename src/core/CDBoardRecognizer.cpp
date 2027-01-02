@@ -666,25 +666,36 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
         calKey ^= (uint64_t)(cal.templates[1][0].gradEnergy * 1000000.f);
         calKey ^= (uint64_t)(cal.templates[1][0].rgb[0] * 1000000.f) << 21;
     }
-    struct NetCache { uint64_t key = 0; PieceNet net; };
-    thread_local NetCache cache;
+    struct NetCache {
+        uint64_t key = 0;
+        PieceNet net;
+        ShapeF tmplShape[13][2];
+        bool haveTmplShape[13][2] = {};
+        SquarePatch obs;
+        SquarePatch adjusted;
+        SquarePatch normalized;
+    };
+    thread_local std::unique_ptr<NetCache> cachePtr;
+    if (!cachePtr) cachePtr = std::make_unique<NetCache>();
+    NetCache& cache = *cachePtr;
     if (cache.key != calKey || !cache.net.ok) {
         cache.net = trainPieceNet(cal);
+        for (int pi = 0; pi < 13; ++pi) for (int sc = 0; sc < 2; ++sc) {
+            if (!cal.hasTemplate[pi][sc]) { cache.haveTmplShape[pi][sc] = false; continue; }
+            cache.tmplShape[pi][sc] = shapeOf(cal.templates[pi][sc]);
+            cache.haveTmplShape[pi][sc] = true;
+        }
         cache.key = calKey;
     }
     PieceNet& net = cache.net;
-    ShapeF tmplShape[13][2];
-    bool haveTmplShape[13][2] = {};
-    for (int pi = 0; pi < 13; ++pi) for (int sc = 0; sc < 2; ++sc) {
-        if (!cal.hasTemplate[pi][sc]) continue;
-        tmplShape[pi][sc] = shapeOf(cal.templates[pi][sc]);
-        haveTmplShape[pi][sc] = true;
-    }
+    const auto& tmplShape = cache.tmplShape;
+    const auto& haveTmplShape = cache.haveTmplShape;
     for (int r = 0; r < 8; ++r) {
         for (int f = 0; f < 8; ++f) {
             int sq = makeSquare(f, r);
             int sc = isLightSquare(f, r) ? 1 : 0;
-            SquarePatch obs = extractSquarePatch(img, rect, f, r, cal.whiteAtBottom);
+            cache.obs = extractSquarePatch(img, rect, f, r, cal.whiteAtBottom);
+            SquarePatch& obs = cache.obs;
             ShapeF obsShape = shapeOf(obs);
 
             float bestScore = -1e9f;
@@ -703,8 +714,8 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                     } else {
                         const auto& empty=cal.templates[0][sc];
                         PatchRGB learned=patchBorderColour(empty);
-                        SquarePatch adjusted=normalizeHighlightedPatch(cal.templates[pi][sc],learned,observedBg,.16f);
-                        score=patchMatchScore(patch,adjusted,pi);
+                        cache.adjusted=normalizeHighlightedPatch(cal.templates[pi][sc],learned,observedBg,.16f);
+                        score=patchMatchScore(patch,cache.adjusted,pi);
                     }
                     if(score>best) {
                         second=best;best=score;winner=pi;
@@ -727,8 +738,8 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                    plausibleEmptyColour(obs,cal.templates[0][sc])) {
                     float originalBest=bestScore,originalSecond=secondScore;
                     int originalPiece=bestPiece;
-                    SquarePatch normalized=normalizeHighlightedPatch(obs,observedBg,learnedBg,.16f);
-                    classify(normalized,false,unused);
+                    cache.normalized=normalizeHighlightedPatch(obs,observedBg,learnedBg,.16f);
+                    classify(cache.normalized,false,unused);
 
                     // Also render learned templates onto the highlighted background.
                     // Border pixels can blend the piece and the background; this second

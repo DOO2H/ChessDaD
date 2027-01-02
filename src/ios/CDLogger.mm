@@ -37,6 +37,9 @@ static NSString *CDReadSmall(NSString *path);
 
 #include <pthread.h>
 #include <atomic>
+#include <exception>
+#include <cxxabi.h>
+#include <stdint.h>
 
 static char gBreadcrumbBuf[2][256] = { "none", "none" };
 static std::atomic<int> gBreadcrumbIdx{0};
@@ -44,6 +47,7 @@ static pthread_mutex_t gBreadcrumbWriteMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t gLogMutex = PTHREAD_MUTEX_INITIALIZER;
 static char gCrashLogPath[PATH_MAX] = "/tmp/chessdad-dylib.log";
 static NSUncaughtExceptionHandler *gPrevExceptionHandler = NULL;
+static std::terminate_handler gPrevTerminateHandler = nullptr;
 static BOOL gCrashHandlersInstalled = NO;
 
 static const char *CDGetLastBreadcrumbSafe(void) {
@@ -89,6 +93,18 @@ static void CDAppendIntToBuf(char *buf, size_t cap, size_t *pos, int v) {
     while (r > 0 && *pos + 1 < cap) buf[(*pos)++] = rev[--r];
 }
 
+static void CDAppendHexToBuf(char *buf, size_t cap, size_t *pos, uintptr_t v) {
+    static const char kHex[] = "0123456789abcdef";
+    CDAppendStrToBuf(buf, cap, pos, "0x");
+    char rev[20];
+    int r = 0;
+    do {
+        rev[r++] = kHex[v & 0xf];
+        v >>= 4;
+    } while (v != 0 && r < 20);
+    while (r > 0 && *pos + 1 < cap) buf[(*pos)++] = rev[--r];
+}
+
 static void CDWriteAllAsyncSafe(int fd, const char *s) {
     if (fd < 0 || !s) return;
     size_t len = 0;
@@ -101,8 +117,19 @@ static void CDWriteAllAsyncSafe(int fd, const char *s) {
     }
 }
 
+static void CDDumpBacktraceAsyncSafe(int fd) {
+    void *frames[24];
+    int count = backtrace(frames, 24);
+    if (count > 0) {
+        CDWriteAllAsyncSafe(fd, "[CRASH-BT]\n");
+        backtrace_symbols_fd(frames, count, fd);
+        CDWriteAllAsyncSafe(fd, "[/CRASH-BT]\n");
+    }
+}
+
 static volatile sig_atomic_t gCrashOnce = 0;
-static void CDSignalCrashHandler(int sig) {
+static void CDSignalCrashInfoHandler(int sig, siginfo_t *info, void *ucontext) {
+    (void)ucontext;
     // raise() without resetting the disposition re-enters this handler and
     // freezes the app: the log fills with the same line and the process never returns.
     if (gCrashOnce) _exit(128 + (sig & 0x7f));
@@ -110,10 +137,16 @@ static void CDSignalCrashHandler(int sig) {
     int fd = open(gCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd < 0) fd = open("/tmp/chessdad-dylib.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd >= 0) {
-        char buf[384];
+        char buf[512];
         size_t pos = 0;
-        CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] signal=");
+        CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] v1.0.35 signal=");
         CDAppendIntToBuf(buf, sizeof(buf), &pos, sig);
+        if (info) {
+            CDAppendStrToBuf(buf, sizeof(buf), &pos, " code=");
+            CDAppendIntToBuf(buf, sizeof(buf), &pos, info->si_code);
+            CDAppendStrToBuf(buf, sizeof(buf), &pos, " addr=");
+            CDAppendHexToBuf(buf, sizeof(buf), &pos, (uintptr_t)info->si_addr);
+        }
         CDAppendStrToBuf(buf, sizeof(buf), &pos, " last_breadcrumb=");
         CDAppendStrToBuf(buf, sizeof(buf), &pos, CDGetLastBreadcrumbSafe());
         if (pos + 1 < sizeof(buf)) buf[pos++] = '\n';
@@ -124,10 +157,47 @@ static void CDSignalCrashHandler(int sig) {
             if (n <= 0) break;
             off += (size_t)n;
         }
+        CDDumpBacktraceAsyncSafe(fd);
         close(fd);
     }
     signal(sig, SIG_DFL);
     raise(sig);
+}
+
+static void CDTerminateHandler(void) {
+    if (!gCrashOnce) {
+        gCrashOnce = 1;
+        int fd = open(gCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd < 0) fd = open("/tmp/chessdad-dylib.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd >= 0) {
+            char buf[768];
+            size_t pos = 0;
+            CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] v1.0.35 std::terminate last_breadcrumb=");
+            CDAppendStrToBuf(buf, sizeof(buf), &pos, CDGetLastBreadcrumbSafe());
+            std::type_info *ti = abi::__cxa_current_exception_type();
+            if (ti && ti->name()) {
+                CDAppendStrToBuf(buf, sizeof(buf), &pos, " type=");
+                CDAppendStrToBuf(buf, sizeof(buf), &pos, ti->name());
+            }
+            if (std::current_exception()) {
+                try {
+                    std::rethrow_exception(std::current_exception());
+                } catch (const std::exception &e) {
+                    CDAppendStrToBuf(buf, sizeof(buf), &pos, " what=");
+                    CDAppendStrToBuf(buf, sizeof(buf), &pos, e.what() ? e.what() : "");
+                } catch (...) {
+                    CDAppendStrToBuf(buf, sizeof(buf), &pos, " what=<non-std>");
+                }
+            }
+            if (pos + 1 < sizeof(buf)) buf[pos++] = '\n';
+            buf[pos] = '\0';
+            CDWriteAllAsyncSafe(fd, buf);
+            CDDumpBacktraceAsyncSafe(fd);
+            close(fd);
+        }
+    }
+    if (gPrevTerminateHandler) gPrevTerminateHandler();
+    std::abort();
 }
 
 static void CDUncaughtExceptionHandler(NSException *exception) {
@@ -330,13 +400,14 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
     }
     gPrevExceptionHandler = NSGetUncaughtExceptionHandler();
     NSSetUncaughtExceptionHandler(&CDUncaughtExceptionHandler);
+    gPrevTerminateHandler = std::set_terminate(&CDTerminateHandler);
 
     CDInstallAltStackForCurrentThread();
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = CDSignalCrashHandler;
+    sa.sa_sigaction = CDSignalCrashInfoHandler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESETHAND | SA_ONSTACK;
+    sa.sa_flags = SA_RESETHAND | SA_ONSTACK | SA_SIGINFO;
     int sigs[] = { SIGSEGV, SIGBUS, SIGTRAP, SIGABRT, SIGILL, SIGFPE };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); ++i) {
         sigaction(sigs[i], &sa, NULL);
@@ -358,7 +429,7 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
 
 + (NSString *)buildDiagnosticReportWithJailbreakRoot:(NSString *)jbRoot {
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"=== ChessDaD Diagnostic Report (%@) ===\n", CDTimestampNow()];
+    [out appendFormat:@"=== ChessDaD v1.0.35 Diagnostic Report (%@) ===\n", CDTimestampNow()];
     [out appendFormat:@"UID=%u EUID=%u Process=%@\n\n", (unsigned)getuid(), (unsigned)geteuid(), CDProcessLabel()];
 
     // 1. Filter plist

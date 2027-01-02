@@ -209,7 +209,9 @@ bool StockfishWrapper::initialize(const std::string& nnuePath) {
         else if (availBytes < nnueBytes + 96ULL * kMB) maxH = std::min(maxH, 32);
         else maxH = std::min(maxH, 64);
         impl_->maxSafeHashMB = std::clamp(maxH, 16, 64);
-        impl_->maxSafeThreads = (availBytes < nnueBytes + 80ULL * kMB) ? 1 : 2;
+        if (availBytes < nnueBytes + 80ULL * kMB) impl_->maxSafeThreads = 1;
+        else if (availBytes < nnueBytes + 140ULL * kMB) impl_->maxSafeThreads = 2;
+        else impl_->maxSafeThreads = 3;
     }
 
     ensureSFGlobals();

@@ -64,36 +64,38 @@ float outsideContinuation(const RGBImage& im, const BoardRect& r) {
 // Fraction of squares whose corner matches its own colour and not the other one.
 // Two stable colours reject menus that happen to have a few strong edges.
 float twoColorFit(const RGBImage& im, const BoardRect& r) {
-    if(!im.valid()||!r.valid()||r.size<64||r.x<0||r.y<0||r.x+r.size>im.width||r.y+r.size>im.height) return 0;
+    if(!im.valid()||im.channels<3||!r.valid()||r.size<64||r.x<0||r.y<0||r.x+r.size>im.width||r.y+r.size>im.height) return 0;
     float s=r.size/8.f;
-    std::vector<RGB> even, odd;
-    even.reserve(36); odd.reserve(36);
+    std::array<RGB, 36> even{}, odd{};
+    int nEven=0, nOdd=0;
     auto at=[&](float fx,float fy)->RGB { return px2(im, r.x+fx*s, r.y+fy*s); };
     for(int j=1;j<=6;++j) for(int i=1;i<=6;++i) {
-        RGB c=at(i+0.22f, j+0.22f);
-        if((i+j)&1) odd.push_back(c); else even.push_back(c);
+        RGB c=at(i+0.20f, j+0.20f);
+        if((i+j)&1) odd[nOdd++]=c; else even[nEven++]=c;
     }
-    auto med=[&](std::vector<RGB>& v)->RGB {
+    auto med=[&](const std::array<RGB, 36>& v, int n)->RGB {
         RGB o{0,0,0};
-        if(v.empty()) return o;
+        if(n<=0) return o;
+        std::array<float, 36> ch{};
         for(int c=0;c<3;++c) {
-            std::vector<float> ch; ch.reserve(v.size());
-            for(const auto& p:v) ch.push_back(p[c]);
-            std::nth_element(ch.begin(), ch.begin()+ch.size()/2, ch.end());
-            o[c]=ch[ch.size()/2];
+            for(int k=0;k<n;++k) ch[k]=v[k][c];
+            std::nth_element(ch.begin(), ch.begin()+n/2, ch.begin()+n);
+            o[c]=ch[n/2];
         }
         return o;
     };
-    RGB eM=med(even), oM=med(odd);
-    if(toneDist(eM,oM)<0.045f) return 0;
+    RGB eM=med(even, nEven), oM=med(odd, nOdd);
+    if(toneDist(eM,oM)<0.036f) return 0;
     int hit=0;
     for(int j=0;j<8;++j) for(int i=0;i<8;++i) {
         RGB expect=((i+j)&1)?oM:eM;
         RGB other=((i+j)&1)?eM:oM;
-        RGB a=at(i+0.22f, j+0.22f);
-        RGB b=at(i+0.78f, j+0.78f);
-        float good=std::min(toneDist(a,expect), toneDist(b,expect));
-        float bad=std::min(toneDist(a,other), toneDist(b,other));
+        // Sample 3 corners so coordinate labels (bottom-left/top-left) or legal-move dots don't corrupt colour fit.
+        RGB a=at(i+0.20f, j+0.20f);
+        RGB b=at(i+0.80f, j+0.20f);
+        RGB c=at(i+0.80f, j+0.80f);
+        float good=std::min({toneDist(a,expect), toneDist(b,expect), toneDist(c,expect)});
+        float bad=std::min({toneDist(a,other), toneDist(b,other), toneDist(c,other)});
         if(good+0.015f<bad) ++hit;
     }
     return hit/64.f;
@@ -520,15 +522,32 @@ BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
 }
 
 bool AdaptiveVision::plausible(const std::array<Piece,64>& b) {
-    int wk=0,bk=0,wp=0,bp=0;
+    int wk=0,bk=0,wp=0,bp=0,wt=0,bt=0;
+    int wq=0,wr=0,wb=0,wn=0,bq=0,br=0,bb=0,bn=0;
     for(int i=0;i<64;++i) {
-        if(b[i]==Piece::WK)++wk;
-        if(b[i]==Piece::BK)++bk;
-        if(b[i]==Piece::WP)++wp;
-        if(b[i]==Piece::BP)++bp;
-        if((i<8||i>=56)&&(pieceType(b[i])==PieceType::Pawn)) return false;
+        Piece p=b[i];
+        if(p==Piece::Empty) continue;
+        if(pieceColor(p)==Color::White) ++wt; else ++bt;
+        switch(p) {
+            case Piece::WK: ++wk; break;
+            case Piece::BK: ++bk; break;
+            case Piece::WP: ++wp; if(i<8||i>=56) return false; break;
+            case Piece::BP: ++bp; if(i<8||i>=56) return false; break;
+            case Piece::WQ: ++wq; break;
+            case Piece::WR: ++wr; break;
+            case Piece::WB: ++wb; break;
+            case Piece::WN: ++wn; break;
+            case Piece::BQ: ++bq; break;
+            case Piece::BR: ++br; break;
+            case Piece::BB: ++bb; break;
+            case Piece::BN: ++bn; break;
+            default: break;
+        }
     }
-    return wk==1&&bk==1&&wp<=8&&bp<=8;
+    if(wk!=1||bk!=1||wp>8||bp>8||wt>16||bt>16) return false;
+    int wExtra=std::max(0,wq-1)+std::max(0,wr-2)+std::max(0,wb-2)+std::max(0,wn-2);
+    int bExtra=std::max(0,bq-1)+std::max(0,br-2)+std::max(0,bb-2)+std::max(0,bn-2);
+    return wExtra<=(8-wp) && bExtra<=(8-bp);
 }
 
 bool AdaptiveVision::reliable(const RecognitionOutput& o) {

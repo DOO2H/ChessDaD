@@ -77,10 +77,13 @@ using namespace chessdad;
     std::atomic<int>                  _stableReads;
     std::atomic<bool>                 _diagMarkerKnownClean;
     std::atomic<bool>                 _lastDiagEnabled;
+    std::atomic<bool>                 _loggedDiscoverySkip;
     RGBImage                          _lastOCRImage;
     MoveList                          _cachedOCR;
     NSTimeInterval                    _lastOCRTime;
     NSString                         *_lastEngineConfigKey;
+    std::string                       _lastAnalyzedFEN;
+    std::string                       _lastAnalyzedEngineKey;
     BOOL                              _darwinRegistered;
     BOOL                              _lifecycleRegistered;
 }
@@ -145,16 +148,34 @@ bool CDMoveFragment(NSString *text) {
 
 bool CDIsStrictlyValidForEngine(const ChessBoard& b) {
     int whiteKings = 0, blackKings = 0;
+    int wPawns = 0, bPawns = 0, wTotal = 0, bTotal = 0;
+    int wQ = 0, wR = 0, wB = 0, wN = 0;
+    int bQ = 0, bR = 0, bB = 0, bN = 0;
     for (int sq = 0; sq < 64; ++sq) {
         Piece p = b.squares[sq];
-        if (p == Piece::WK) ++whiteKings;
-        else if (p == Piece::BK) ++blackKings;
-        else if (p == Piece::WP || p == Piece::BP) {
-            int r = squareRank(sq);
-            if (r == 0 || r == 7) return false;
+        if (p == Piece::Empty) continue;
+        if (pieceColor(p) == Color::White) ++wTotal; else ++bTotal;
+        switch (p) {
+            case Piece::WK: ++whiteKings; break;
+            case Piece::BK: ++blackKings; break;
+            case Piece::WP: { int r = squareRank(sq); if (r == 0 || r == 7) return false; ++wPawns; break; }
+            case Piece::BP: { int r = squareRank(sq); if (r == 0 || r == 7) return false; ++bPawns; break; }
+            case Piece::WQ: ++wQ; break;
+            case Piece::WR: ++wR; break;
+            case Piece::WB: ++wB; break;
+            case Piece::WN: ++wN; break;
+            case Piece::BQ: ++bQ; break;
+            case Piece::BR: ++bR; break;
+            case Piece::BB: ++bB; break;
+            case Piece::BN: ++bN; break;
+            default: return false;
         }
     }
     if (whiteKings != 1 || blackKings != 1) return false;
+    if (wPawns > 8 || bPawns > 8 || wTotal > 16 || bTotal > 16) return false;
+    int wExtra = std::max(0, wQ - 1) + std::max(0, wR - 2) + std::max(0, wB - 2) + std::max(0, wN - 2);
+    int bExtra = std::max(0, bQ - 1) + std::max(0, bR - 2) + std::max(0, bB - 2) + std::max(0, bN - 2);
+    if (wExtra > (8 - wPawns) || bExtra > (8 - bPawns)) return false;
     // Opponent king cannot already be attacked by side to move (illegal position -> Stockfish assert/abort).
     if (b.inCheck(opposite(b.sideToMove))) return false;
     // Validate castling rights match king and rook home squares.
@@ -387,6 +408,7 @@ static SafetyNet gSafety;
         _gameOverShown.store(false);
         _diagMarkerKnownClean.store(false);
         _lastDiagEnabled.store(false);
+        _loggedDiscoverySkip.store(false);
         _modelReader = [[CDModelReader alloc] init];
     }
     return self;
@@ -414,6 +436,11 @@ static SafetyNet gSafety;
                 usingBlock:^(NSNotification *n) {
         (void)n;
         self->_inBackground.store(true);
+        {
+            std::lock_guard<std::mutex> lock(self->_stateLock);
+            self->_lastAnalyzedFEN.clear();
+            self->_lastAnalyzedEngineKey.clear();
+        }
         if (self->_engine && self->_engineReady.load()) self->_engine->stop();
         dispatch_async(dispatch_get_main_queue(), ^{
             [self.pollTimer invalidate];
@@ -474,6 +501,7 @@ static SafetyNet gSafety;
 
     CDConfig *cfg = [CDConfig sharedConfig];
     _lastDiagEnabled.store(cfg.diagnosticsEnabled);
+    [CDLogger setVerboseBreadcrumbsEnabled:cfg.diagnosticsEnabled];
     _lastEngineConfigKey = [self engineConfigKeyForConfig:cfg];
     BOOL visionOnly = [CDScopeGuard isVisionOnlyHost];
     CDLog(@"CTRL", @"startIfAllowed bundle=%@ enabled=%d visionOnly=%d",
@@ -591,6 +619,7 @@ static SafetyNet gSafety;
             self->_lastEngineConfigKey = newEngineKey;
             self->_diagMarkerKnownClean.store(false);
             self->_lastDiagEnabled.store(cfg.diagnosticsEnabled);
+            [CDLogger setVerboseBreadcrumbsEnabled:cfg.diagnosticsEnabled];
             gSafety.reset();
 
             if (!self.overlay && cfg.enabled) [self attachOverlayWindow];
@@ -703,6 +732,11 @@ static SafetyNet gSafety;
     ++_analysisSeq;
     _hasValidBoard.store(false);
     _refreshDisplay.store(true);
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        _lastAnalyzedFEN.clear();
+        _lastAnalyzedEngineKey.clear();
+    }
     if(_engineReady.load() && _engine)_engine->stop();
     dispatch_async(dispatch_get_main_queue(), ^{
         [self.overlay clearBoardOverlay];
@@ -871,6 +905,8 @@ static SafetyNet gSafety;
     {
         std::lock_guard<std::mutex> lock(_stateLock);
         _lastAnalysis = AnalysisResult{};
+        _lastAnalyzedFEN.clear();
+        _lastAnalyzedEngineKey.clear();
         _boardBeforeOpp.reset();
         _lastOppMove.reset();
     }
@@ -1147,7 +1183,9 @@ static SafetyNet gSafety;
         }
     } else if (cfg.diagnosticsEnabled) {
         CDLogBreadcrumb(@"capture.discovery.report.skipped");
-        CDLog(@"SKIP", @"discoveryReport skipped (strategy=%s visionOnly=%d)", chessdad::strategyName(strategy), visionOnly ? 1 : 0);
+        if (!_loggedDiscoverySkip.exchange(true)) {
+            CDLog(@"SKIP", @"discoveryReport skipped (strategy=%s visionOnly=%d)", chessdad::strategyName(strategy), visionOnly ? 1 : 0);
+        }
     }
     uint64_t epoch=_scopeEpoch.load();
     _pendingStages.fetch_add(1);
@@ -1316,6 +1354,8 @@ static SafetyNet gSafety;
             {
                 std::lock_guard<std::mutex> lock(self->_stateLock);
                 self->_lastAnalysis = AnalysisResult{};
+                self->_lastAnalyzedFEN.clear();
+                self->_lastAnalyzedEngineKey.clear();
                 self->_boardBeforeOpp.reset();
                 self->_lastOppMove.reset();
             }
@@ -1401,6 +1441,11 @@ static SafetyNet gSafety;
         return;
     }
     auto legalMoves = boardSnap.generateLegalMoves();
+    if (legalMoves.size() > 218) {
+        // Real chess positions cannot exceed 218 legal moves; prevents Stockfish MoveList[MAX_MOVES=256] overflow.
+        CDLog(@"WARN", @"Skipping analysis: implausible legal move count (%zu)", legalMoves.size());
+        return;
+    }
     if (legalMoves.empty()) {
         // Checkmate or stalemate: stop engine and clear stale arrows immediately so hints never hang after a game ends.
         BOOL isMate = boardSnap.inCheck(boardSnap.sideToMove);
@@ -1435,9 +1480,19 @@ static SafetyNet gSafety;
         return;
     }
 
-    uint64_t seq = ++_analysisSeq;
     std::string fen = boardSnap.toFEN();
     if (fen.empty()) return;
+    std::string engKey = CDString([self engineConfigKeyForConfig:cfg]);
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        if (fen == _lastAnalyzedFEN && engKey == _lastAnalyzedEngineKey) {
+            return;
+        }
+        _lastAnalyzedFEN = fen;
+        _lastAnalyzedEngineKey = engKey;
+    }
+
+    uint64_t seq = ++_analysisSeq;
     EngineConfig eCfg = [cfg toEngineConfigApplyingThermalCap:YES];
 
     // Signal cancellation cleanly (StockfishWrapper guards stop() against go()/newGame()).
@@ -1474,6 +1529,13 @@ static SafetyNet gSafety;
 
         if (self->_analysisSeq.load() != seq) return;
         if (res.lines.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(self->_stateLock);
+                if (self->_lastAnalyzedFEN == fen) {
+                    self->_lastAnalyzedFEN.clear();
+                    self->_lastAnalyzedEngineKey.clear();
+                }
+            }
             // If Stockfish returned no legal moves for a valid position, clear stale hints instead of freezing them.
             if (res.bestMoveUCI == "(none)") {
                 [self clearHintsWithToast:nil];
@@ -1757,6 +1819,7 @@ static SafetyNet gSafety;
     NSString *newEngineKey = [self engineConfigKeyForConfig:config];
     BOOL engineChanged = ![oldEngineKey isEqualToString:newEngineKey];
     _lastEngineConfigKey = newEngineKey;
+    [CDLogger setVerboseBreadcrumbsEnabled:config.diagnosticsEnabled];
     gSafety.reset();
 
     _userActivatedCapture.store(true);
@@ -1787,6 +1850,11 @@ static SafetyNet gSafety;
 - (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom {
     // The visible board remains authoritative; refresh it using the requested orientation as a starting point.
     _refreshDisplay.store(true);
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        _lastAnalyzedFEN.clear();
+        _lastAnalyzedEngineKey.clear();
+    }
     [self.visionQueue async:^{
         self->_tracker.calibration.whiteAtBottom=whiteAtBottom;
         if (self->_hasValidBoard.load()) {
@@ -1809,6 +1877,8 @@ static SafetyNet gSafety;
     {
         std::lock_guard<std::mutex> lock(_stateLock);
         _lastAnalysis = AnalysisResult{};
+        _lastAnalyzedFEN.clear();
+        _lastAnalyzedEngineKey.clear();
     }
     [self.overlay clearBoardOverlay];
     [self scheduleDebouncedCapture:0.05];

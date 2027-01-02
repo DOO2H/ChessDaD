@@ -106,36 +106,49 @@ Color turnFromVisualEvidence(const RGBImage& im,const BoardRect& rect,
     if(wc!=bc)return wc?Color::White:Color::Black;
     if(!cal.calibrated||!rect.valid())return Color::None;
 
-    std::vector<int> highlighted;
+    Col expectedBg[2]{};
+    std::array<float,SquarePatch::kPixels> vals{};
+    for(int sc=0;sc<2;++sc) {
+        const auto& bg=cal.templates[0][sc];
+        for(int c=0;c<3;++c) {
+            for(int i=0;i<SquarePatch::kPixels;++i)vals[i]=bg.rgb[i*3+c];
+            std::nth_element(vals.begin(),vals.begin()+vals.size()/2,vals.end());
+            expectedBg[sc][c]=vals[vals.size()/2];
+        }
+    }
+
+    int highlighted[4]{};
+    int hlCount=0;
+    auto get=[](const SquarePatch& q,int i)->Col{return {q.rgb[i*3],q.rgb[i*3+1],q.rgb[i*3+2]};};
+    std::array<float,SquarePatch::kPixels> obs0{}, obs1{}, obs2{};
     for(int sq=0;sq<64;++sq) {
+        int pi=(int)s[sq];
+        if(pi<0||pi>=13)continue;
         int f=squareFile(sq),r=squareRank(sq);
         int sc=(f+r)&1;
         auto p=BoardRecognizer::extractSquarePatch(im,rect,f,r,cal.whiteAtBottom);
-        const auto& bg=cal.templates[0][sc];
-        const auto& piece=cal.templates[(int)s[sq]][sc];
-        auto get=[](const SquarePatch& q,int i)->Col{return {q.rgb[i*3],q.rgb[i*3+1],q.rgb[i*3+2]};};
-        Col expected{};
-        for(int c=0;c<3;++c) {
-            std::array<float,SquarePatch::kPixels> vals{};
-            for(int i=0;i<SquarePatch::kPixels;++i)vals[i]=bg.rgb[i*3+c];
-            std::nth_element(vals.begin(),vals.begin()+vals.size()/2,vals.end());
-            expected[c]=vals[vals.size()/2];
-        }
-        std::array<std::vector<float>,3> observed;
+        const auto& piece=cal.templates[pi][sc];
+        const Col& expected=expectedBg[sc];
+        int n=0;
         for(int i=0;i<SquarePatch::kPixels;++i) {
             if(distance(get(piece,i),expected)>.045f)continue;
-            for(int c=0;c<3;++c)observed[c].push_back(p.rgb[i*3+c]);
+            obs0[n]=p.rgb[i*3];
+            obs1[n]=p.rgb[i*3+1];
+            obs2[n]=p.rgb[i*3+2];
+            ++n;
         }
-        if(observed[0].size()<20)continue;
-        Col actual{};
-        for(int c=0;c<3;++c) {
-            auto& v=observed[c];
-            std::nth_element(v.begin(),v.begin()+v.size()/2,v.end());
-            actual[c]=v[v.size()/2];
+        if(n<20)continue;
+        std::nth_element(obs0.begin(),obs0.begin()+n/2,obs0.begin()+n);
+        std::nth_element(obs1.begin(),obs1.begin()+n/2,obs1.begin()+n);
+        std::nth_element(obs2.begin(),obs2.begin()+n/2,obs2.begin()+n);
+        Col actual{obs0[n/2], obs1[n/2], obs2[n/2]};
+        if(distance(actual,expected)>.065f) {
+            if(hlCount<4)highlighted[hlCount]=sq;
+            ++hlCount;
+            if(hlCount>2)return Color::None;
         }
-        if(distance(actual,expected)>.065f)highlighted.push_back(sq);
     }
-    if(highlighted.size()!=2)return Color::None;
+    if(hlCount!=2)return Color::None;
     Piece a=s[highlighted[0]],c=s[highlighted[1]];
     if((a==Piece::Empty)==(c==Piece::Empty))return Color::None;
     return opposite(pieceColor(a==Piece::Empty?c:a));

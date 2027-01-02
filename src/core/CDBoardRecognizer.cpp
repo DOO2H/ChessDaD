@@ -152,20 +152,20 @@ bool plausibleEmptyColour(const SquarePatch& obs,const SquarePatch& expected) {
     if(chroma<=0.055f && std::fabs(lo-le)<=0.22f) return true;
     if(patchColourDistance(o,e)<=.10f)return true;
     const PatchRGB highlights[]={
-        {1.f,1.f,.20f},{.90f,.82f,.27f},{1.f,.80f,.10f},
-        {.61f,.78f,0.f},{.40f,.75f,.30f},{.20f,.80f,.35f},
-        {1.f,.55f,.10f},{1.f,.15f,.15f},{.20f,.50f,1.f},
-        {.10f,.70f,1.f}
+        {1.f,1.f,.20f},{.96f,.96f,.41f},{.90f,.82f,.27f},{1.f,.80f,.10f},
+        {.73f,.79f,.17f},{.61f,.78f,0.f},{.40f,.75f,.30f},{.20f,.80f,.35f},
+        {1.f,.55f,.10f},{.95f,.42f,.28f},{1.f,.15f,.15f},{.86f,.20f,.24f},
+        {.20f,.50f,1.f},{.10f,.70f,1.f},{.58f,.35f,.92f}
     };
     for(const auto& h:highlights) {
         float num=0,den=0;
         for(int c=0;c<3;++c){num+=(o[c]-e[c])*(h[c]-e[c]);den+=(h[c]-e[c])*(h[c]-e[c]);}
         if(den<1e-6f)continue;
         float alpha=num/den;
-        if(alpha<0||alpha>.70f)continue;
+        if(alpha<0||alpha>.72f)continue;
         PatchRGB mixed{};
         for(int c=0;c<3;++c)mixed[c]=e[c]+alpha*(h[c]-e[c]);
-        if(patchColourDistance(o,mixed)<.055f)return true;
+        if(patchColourDistance(o,mixed)<.060f)return true;
     }
     return false;
 }
@@ -173,50 +173,56 @@ bool plausibleEmptyColour(const SquarePatch& obs,const SquarePatch& expected) {
 PatchRGB patchBorderColour(const SquarePatch& p) {
     constexpr int D=SquarePatch::kDim;
     PatchRGB out{};
+    std::array<float, D * 4> v{};
     for(int c=0;c<3;++c) {
-        std::vector<float> v;
+        int n=0;
         for(int k=0;k<D;++k) {
-            v.push_back(p.rgb[k*3+c]);
-            v.push_back(p.rgb[((D-1)*D+k)*3+c]);
-            v.push_back(p.rgb[(k*D)*3+c]);
-            v.push_back(p.rgb[(k*D+D-1)*3+c]);
+            v[n++]=p.rgb[k*3+c];
+            v[n++]=p.rgb[((D-1)*D+k)*3+c];
+            v[n++]=p.rgb[(k*D)*3+c];
+            v[n++]=p.rgb[(k*D+D-1)*3+c];
         }
-        std::nth_element(v.begin(),v.begin()+v.size()/2,v.end());
-        out[c]=v[v.size()/2];
+        std::nth_element(v.begin(),v.begin()+n/2,v.begin()+n);
+        out[c]=v[n/2];
     }
     return out;
 }
 
+PatchRGB pieceInkOf(const SquarePatch& p) {
+    PatchRGB bg=patchBorderColour(p);
+    float lb=luma(bg[0],bg[1],bg[2]);
+    constexpr int D=SquarePatch::kDim;
+    constexpr int kMaxInterior=(D-4)*(D-4);
+    std::array<float, kMaxInterior> ch0{}, ch1{}, ch2{};
+    int n=0;
+    for(int y=2;y<D-2;++y) for(int x=2;x<D-2;++x) {
+        int i=(y*D+x)*3;
+        PatchRGB q{p.rgb[i],p.rgb[i+1],p.rgb[i+2]};
+        float lq=luma(q[0],q[1],q[2]);
+        if(patchColourDistance(q,bg)<=0.10f && std::fabs(lq-lb)<=0.12f) continue;
+        ch0[n]=q[0]; ch1[n]=q[1]; ch2[n]=q[2];
+        ++n;
+    }
+    if(n<8) return bg;
+    PatchRGB o=bg;
+    std::nth_element(ch0.begin(), ch0.begin()+n/2, ch0.begin()+n); o[0]=ch0[n/2];
+    std::nth_element(ch1.begin(), ch1.begin()+n/2, ch1.begin()+n); o[1]=ch1[n/2];
+    std::nth_element(ch2.begin(), ch2.begin()+n/2, ch2.begin()+n); o[2]=ch2[n/2];
+    return o;
+}
+
 // Colour of the stone itself, with the square colour removed.
 // A highlight changes the square; the piece's chroma and lightness stay.
-float pieceInkSim(const SquarePatch& a, const SquarePatch& b) {
-    auto ink=[&](const SquarePatch& p)->PatchRGB {
-        PatchRGB bg=patchBorderColour(p);
-        float lb=luma(bg[0],bg[1],bg[2]);
-        std::vector<float> ch[3];
-        for(int i=0;i<3;++i) ch[i].reserve(64);
-        constexpr int D=SquarePatch::kDim;
-        for(int y=2;y<D-2;++y) for(int x=2;x<D-2;++x) {
-            int i=(y*D+x)*3;
-            PatchRGB q{p.rgb[i],p.rgb[i+1],p.rgb[i+2]};
-            float lq=luma(q[0],q[1],q[2]);
-            if(patchColourDistance(q,bg)<=0.10f && std::fabs(lq-lb)<=0.12f) continue;
-            for(int c=0;c<3;++c) ch[c].push_back(q[c]);
-        }
-        PatchRGB o=bg;
-        if(ch[0].size()<8) return o;
-        for(int c=0;c<3;++c) {
-            std::nth_element(ch[c].begin(), ch[c].begin()+ch[c].size()/2, ch[c].end());
-            o[c]=ch[c][ch[c].size()/2];
-        }
-        return o;
-    };
-    PatchRGB A=ink(a), B=ink(b);
+float pieceInkSimRGB(const PatchRGB& A, const PatchRGB& B) {
     float la=luma(A[0],A[1],A[2]), lb=luma(B[0],B[1],B[2]);
     float chroma=0.f;
     for(int c=0;c<3;++c) chroma+=std::fabs((A[c]-la)-(B[c]-lb));
     chroma/=3.f;
     return std::max(0.f, 1.f-chroma*3.2f-std::fabs(la-lb)*0.85f);
+}
+
+float pieceInkSim(const SquarePatch& a, const SquarePatch& b) {
+    return pieceInkSimRGB(pieceInkOf(a), pieceInkOf(b));
 }
 
 // Replace a translucent square highlight with the colour learned at calibration.
@@ -242,10 +248,10 @@ SquarePatch normalizeHighlightedPatch(const SquarePatch& obs,const PatchRGB& fro
 struct ShapeF { float v[8]; };
 ShapeF shapeOf(const SquarePatch& p);
 float shapeSim(const ShapeF& a,const ShapeF& b);
-float pieceInkSim(const SquarePatch& a,const SquarePatch& b);
 
 float patchMatchScore(const SquarePatch& obs,const SquarePatch& tmpl,int pi,
-                     const ShapeF* obsShape=nullptr,const ShapeF* tmplShape=nullptr) {
+                     const ShapeF* obsShape=nullptr,const ShapeF* tmplShape=nullptr,
+                     const PatchRGB* obsInk=nullptr,const PatchRGB* tmplInk=nullptr) {
     float rgbSim=l1SimilarityRGB(obs,tmpl);
     float rgbZNCC=znccFloat(obs.rgb.data(),tmpl.rgb.data(),SquarePatch::kPixels*3);
     float gradZNCC=znccFloat(obs.grad.data(),tmpl.grad.data(),SquarePatch::kPixels);
@@ -256,7 +262,8 @@ float patchMatchScore(const SquarePatch& obs,const SquarePatch& tmpl,int pi,
             return 0.20f*rgbSim+0.80f*emptyGradSim+0.15f;
         return 0.45f*rgbSim+0.55f*emptyGradSim-0.25f;
     }
-    float color=0.30f*rgbSim+0.22f*rgbZNCC+0.20f*gradZNCC+0.28f*pieceInkSim(obs,tmpl)-0.12f*energyDiff;
+    float inkS=(obsInk&&tmplInk)?pieceInkSimRGB(*obsInk,*tmplInk):pieceInkSim(obs,tmpl);
+    float color=0.30f*rgbSim+0.22f*rgbZNCC+0.20f*gradZNCC+0.28f*inkS-0.12f*energyDiff;
     // The silhouette separates a bishop from a pawn when the colours are close.
     return 0.58f*color+0.42f*((obsShape&&tmplShape)?shapeSim(*obsShape,*tmplShape):shapeSim(shapeOf(obs),shapeOf(tmpl)));
 }
@@ -670,6 +677,7 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
         uint64_t key = 0;
         PieceNet net;
         ShapeF tmplShape[13][2];
+        PatchRGB tmplInk[13][2];
         bool haveTmplShape[13][2] = {};
         SquarePatch obs;
         SquarePatch adjusted;
@@ -683,12 +691,14 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
         for (int pi = 0; pi < 13; ++pi) for (int sc = 0; sc < 2; ++sc) {
             if (!cal.hasTemplate[pi][sc]) { cache.haveTmplShape[pi][sc] = false; continue; }
             cache.tmplShape[pi][sc] = shapeOf(cal.templates[pi][sc]);
+            cache.tmplInk[pi][sc]   = pieceInkOf(cal.templates[pi][sc]);
             cache.haveTmplShape[pi][sc] = true;
         }
         cache.key = calKey;
     }
     PieceNet& net = cache.net;
     const auto& tmplShape = cache.tmplShape;
+    const auto& tmplInk   = cache.tmplInk;
     const auto& haveTmplShape = cache.haveTmplShape;
     for (int r = 0; r < 8; ++r) {
         for (int f = 0; f < 8; ++f) {
@@ -697,12 +707,14 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
             cache.obs = extractSquarePatch(img, rect, f, r, cal.whiteAtBottom);
             SquarePatch& obs = cache.obs;
             ShapeF obsShape = shapeOf(obs);
+            PatchRGB obsInk = pieceInkOf(obs);
 
             float bestScore = -1e9f;
             float secondScore = -1e9f;
             int bestPiece = 0;
 
-            auto classify = [&](const SquarePatch& patch, bool adjustTemplates, const PatchRGB& observedBg) {
+            auto classify = [&](const SquarePatch& patch, bool adjustTemplates, const PatchRGB& observedBg,
+                                const ShapeF* patchShape, const PatchRGB* patchInk) {
                 float best=-1e9f,second=-1e9f;
                 int winner=0;
                 for(int pi=0;pi<13;++pi) {
@@ -710,7 +722,8 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                     float score;
                     if(!adjustTemplates) {
                         const ShapeF* ts = haveTmplShape[pi][sc] ? &tmplShape[pi][sc] : nullptr;
-                        score=patchMatchScore(patch,cal.templates[pi][sc],pi,&obsShape,ts);
+                        const PatchRGB* ti = haveTmplShape[pi][sc] ? &tmplInk[pi][sc] : nullptr;
+                        score=patchMatchScore(patch,cal.templates[pi][sc],pi,patchShape,ts,patchInk,ti);
                     } else {
                         const auto& empty=cal.templates[0][sc];
                         PatchRGB learned=patchBorderColour(empty);
@@ -729,7 +742,7 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                 bestScore=best;secondScore=second;bestPiece=winner;
             };
             PatchRGB unused{};
-            classify(obs,false,unused);
+            classify(obs,false,unused,&obsShape,&obsInk);
 
             if(bestScore<.88f || bestScore-secondScore<.04f) {
                 PatchRGB observedBg=patchBorderColour(obs);
@@ -739,7 +752,9 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                     float originalBest=bestScore,originalSecond=secondScore;
                     int originalPiece=bestPiece;
                     cache.normalized=normalizeHighlightedPatch(obs,observedBg,learnedBg,.16f);
-                    classify(cache.normalized,false,unused);
+                    ShapeF normShape = shapeOf(cache.normalized);
+                    PatchRGB normInk = pieceInkOf(cache.normalized);
+                    classify(cache.normalized,false,unused,&normShape,&normInk);
 
                     // Also render learned templates onto the highlighted background.
                     // Border pixels can blend the piece and the background; this second
@@ -747,7 +762,7 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
                     float nBest=bestScore,nSecond=secondScore;
                     int nPiece=bestPiece;
                     if(nBest<.80f || nBest-nSecond<.025f) {
-                        classify(obs,true,observedBg);
+                        classify(obs,true,observedBg,nullptr,nullptr);
                         if(nBest>=bestScore) {
                             bestScore=nBest;secondScore=nSecond;bestPiece=nPiece;
                         }

@@ -70,12 +70,14 @@ jobs:
             echo "==> Compiling Stockfish 19 ($ARCH)..."
             TARGET_TRIPLE="${ARCH}-apple-ios15.0"
             # Keep native Apple arm64e PAC ABI (do NOT pass -march=armv8.2-a which strips armv8.3-a pauth!)
-            SIMD_FLAGS="-DUSE_NEON=8"
+            # Hide all Stockfish symbols so dyld NEVER coalesces weak templates with a host app's own Stockfish (e.g. Chess.com).
+            SIMD_FLAGS="-DUSE_NEON=8 -DUSE_POPCNT"
             rm -f "/tmp/chessdad-build-failed-$ARCH"
             for f in $SF_FILES; do
               { "$CXX_BIN" -target "$TARGET_TRIPLE" -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 \
                 -std=c++17 -O3 -DNDEBUG -DIS_64BIT $SIMD_FLAGS \
                 -DNNUE_EMBEDDING_OFF -fno-exceptions -fPIC \
+                -fvisibility=hidden -fvisibility-inlines-hidden \
                 -I"$SF_SRC" -c "$SF_SRC/$f" -o "$OUT_DIR/$ARCH/$f.o"; } || touch "/tmp/chessdad-build-failed-$ARCH" &
             done
             wait

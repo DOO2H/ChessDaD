@@ -43,6 +43,7 @@ static NSString *CDReadSmall(NSString *path);
 
 static char gBreadcrumbBuf[2][256] = { "none", "none" };
 static std::atomic<int> gBreadcrumbIdx{0};
+static std::atomic<bool> gVerboseBreadcrumbs{false};
 static pthread_mutex_t gBreadcrumbWriteMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t gLogMutex = PTHREAD_MUTEX_INITIALIZER;
 static char gCrashLogPath[PATH_MAX] = "/tmp/chessdad-dylib.log";
@@ -137,15 +138,23 @@ static void CDSignalCrashInfoHandler(int sig, siginfo_t *info, void *ucontext) {
     int fd = open(gCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd < 0) fd = open("/tmp/chessdad-dylib.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd >= 0) {
-        char buf[512];
+        char tname[64] = {};
+#ifdef __APPLE__
+        if (pthread_getname_np(pthread_self(), tname, sizeof(tname)) != 0) tname[0] = '\0';
+#endif
+        char buf[640];
         size_t pos = 0;
-        CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] v1.0.35 signal=");
+        CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] v1.0.36 signal=");
         CDAppendIntToBuf(buf, sizeof(buf), &pos, sig);
         if (info) {
             CDAppendStrToBuf(buf, sizeof(buf), &pos, " code=");
             CDAppendIntToBuf(buf, sizeof(buf), &pos, info->si_code);
             CDAppendStrToBuf(buf, sizeof(buf), &pos, " addr=");
             CDAppendHexToBuf(buf, sizeof(buf), &pos, (uintptr_t)info->si_addr);
+        }
+        if (tname[0]) {
+            CDAppendStrToBuf(buf, sizeof(buf), &pos, " thread=");
+            CDAppendStrToBuf(buf, sizeof(buf), &pos, tname);
         }
         CDAppendStrToBuf(buf, sizeof(buf), &pos, " last_breadcrumb=");
         CDAppendStrToBuf(buf, sizeof(buf), &pos, CDGetLastBreadcrumbSafe());
@@ -172,7 +181,7 @@ static void CDTerminateHandler(void) {
         if (fd >= 0) {
             char buf[768];
             size_t pos = 0;
-            CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] v1.0.35 std::terminate last_breadcrumb=");
+            CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] v1.0.36 std::terminate last_breadcrumb=");
             CDAppendStrToBuf(buf, sizeof(buf), &pos, CDGetLastBreadcrumbSafe());
             std::type_info *ti = abi::__cxa_current_exception_type();
             if (ti && ti->name()) {
@@ -356,9 +365,19 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
     }
 }
 
++ (void)setVerboseBreadcrumbsEnabled:(BOOL)enabled {
+    gVerboseBreadcrumbs.store(enabled ? true : false, std::memory_order_release);
+}
+
 + (void)breadcrumbWithJailbreakRoot:(NSString *)jbRoot stage:(NSString *)stage {
     const char *s = (stage && stage.UTF8String) ? stage.UTF8String : "unknown";
     CDSetLastBreadcrumbSafe(s);
+    // Keep RAM breadcrumb always fresh (lock-free, ~20ns), but skip per-frame disk I/O
+    // for routine capture.* steps unless diagnostics mode is enabled (or unit tests pass jbRoot).
+    if (!jbRoot.length && !gVerboseBreadcrumbs.load(std::memory_order_acquire) &&
+        stage.length && [stage hasPrefix:@"capture."]) {
+        return;
+    }
     @try {
         NSString *line = [NSString stringWithFormat:@"[%@] [%@] [STEP] %@\n",
                           CDTimestampNow(), CDProcessLabel(), stage ?: @"unknown"];
@@ -429,7 +448,7 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
 
 + (NSString *)buildDiagnosticReportWithJailbreakRoot:(NSString *)jbRoot {
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"=== ChessDaD v1.0.35 Diagnostic Report (%@) ===\n", CDTimestampNow()];
+    [out appendFormat:@"=== ChessDaD v1.0.36 Diagnostic Report (%@) ===\n", CDTimestampNow()];
     [out appendFormat:@"UID=%u EUID=%u Process=%@\n\n", (unsigned)getuid(), (unsigned)geteuid(), CDProcessLabel()];
 
     // 1. Filter plist
@@ -575,7 +594,7 @@ static NSString *CDMarkerPath(NSString *jbRoot, NSString *bid) {
 static NSString *CDSafeModePath(NSString *jbRoot, NSString *bid) {
     return [CDGuardDir(jbRoot) stringByAppendingPathComponent:[NSString stringWithFormat:@"safemode-%@.txt", CDSanitizeBundle(bid)]];
 }
-static BOOL CDWriteSync(NSString *path, NSString *text) {
+static BOOL CDWriteSync(NSString *path, NSString *text, BOOL doFsync) {
     const char *fsPath = path.fileSystemRepresentation;
     int fd = open(fsPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0 && errno == ENOENT) {
@@ -595,7 +614,7 @@ static BOOL CDWriteSync(NSString *path, NSString *text) {
         p += n; left -= (size_t)n;
     }
     fchmod(fd, 0666);
-    fsync(fd);
+    if (doFsync) (void)fsync(fd);
     close(fd);
     return left == 0;
 }
@@ -607,7 +626,9 @@ static NSString *CDReadSmall(NSString *path) {
 
 
 + (void)markStageInProgress:(NSString *)stage bundleID:(NSString *)bundleID {
-    @try { CDWriteSync(CDMarkerPath(nil, bundleID), [NSString stringWithFormat:@"%@\n", stage ?: @"unknown"]); } @catch (NSException *e) { (void)e; }
+    // Kernel page cache persists written bytes across process crashes (SIGSEGV/SIGABRT),
+    // so skipping fsync() eliminates ~16 APFS stalls/sec on the main thread without losing crash tracking.
+    @try { CDWriteSync(CDMarkerPath(nil, bundleID), [NSString stringWithFormat:@"%@\n", stage ?: @"unknown"], NO); } @catch (NSException *e) { (void)e; }
 }
 + (void)clearStageMarkerForBundleID:(NSString *)bundleID {
     @try { unlink(CDMarkerPath(nil, bundleID).fileSystemRepresentation); } @catch (NSException *e) { (void)e; }
@@ -618,7 +639,7 @@ static NSString *CDReadSmall(NSString *path) {
         if (access(marker.fileSystemRepresentation, F_OK) != 0) return nil;
         NSString *stage = CDReadSmall(marker);
         if (!stage.length) stage = @"unknown";
-        CDWriteSync(CDSafeModePath(nil, bundleID), [NSString stringWithFormat:@"%@\n", stage]);
+        CDWriteSync(CDSafeModePath(nil, bundleID), [NSString stringWithFormat:@"%@\n", stage], YES);
         unlink(marker.fileSystemRepresentation);
         return stage;
     } @catch (NSException *e) { (void)e; return nil; }

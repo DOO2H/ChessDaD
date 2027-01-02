@@ -21,4 +21,5 @@ check('CDSafeSendObject' in web and 'CDSafeSendBool' in web, 'CDWebCapture uses 
 check('capture.post.snapshot.begin' in ctrl, 'post-snapshot breadcrumb exists')
 check('consumeCrashMarkerForBundleID' in ctrl and 'healCrashForBundleID' in ctrl, 'crash marker feeds auto-heal')
 check('detachBecauseBindingChanged' in ctrl, 'binding change detaches')
+check('std::make_shared<AnalysisResult>(prog)' in ctrl and 'updateAnalysis:prog ' not in ctrl, 'progressive AnalysisResult copied to owned shared_ptr before async dispatch')
 raise SystemExit(fail)

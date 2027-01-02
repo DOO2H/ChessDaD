@@ -1775,19 +1775,25 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
         AnalysisResult res = self->_engine->analyzePosition(fen, eCfg, ^(const AnalysisResult& prog) {
             // Executes on Stockfish's internal C++ std::thread: MUST have @autoreleasepool + try/@try
             // so NO exception can ever call std::terminate() (SIGABRT).
+            // CRITICAL: NEVER capture `const AnalysisResult& prog` directly into dispatch_async —
+            // Objective-C++ blocks capture C++ references by raw pointer to Stockfish's stack variable,
+            // causing use-after-free SIGSEGV once onProgressiveUpdate returns! Always copy to owned shared_ptr.
             try {
                 @autoreleasepool {
                     @try {
                         if (self->_analysisSeq.load() != seq) return;
-                        MoveExplanation exp = MoveExplainer::explainMove(boardSnap, prog, oppBefore, oppMove);
+                        auto progCopy = std::make_shared<AnalysisResult>(prog);
+                        auto expCopy = std::make_shared<MoveExplanation>(
+                            MoveExplainer::explainMove(boardSnap, *progCopy, oppBefore, oppMove));
+                        ChessBoard boardCopy = boardSnap;
                         dispatch_async(dispatch_get_main_queue(), ^{
                             try {
                                 @try {
                                     if (self->_analysisSeq.load() != seq || !self->_hasValidBoard.load()) return;
                                     CDConfig *liveCfg = [CDConfig sharedConfig];
-                                    if (!liveCfg.enabled || ![self shouldShowHintsForBoard:boardSnap config:liveCfg]) return;
-                                    self.overlay.hintsActive = !prog.lines.empty();
-                                    [self.overlay updateAnalysis:prog board:boardSnap explanation:exp config:liveCfg];
+                                    if (!liveCfg.enabled || ![self shouldShowHintsForBoard:boardCopy config:liveCfg]) return;
+                                    self.overlay.hintsActive = !progCopy->lines.empty();
+                                    [self.overlay updateAnalysis:*progCopy board:boardCopy explanation:*expCopy config:liveCfg];
                                 } @catch (NSException *e) {
                                     CDLog(@"ERROR", @"progressive overlay update exception: %@", e);
                                 }
@@ -1817,15 +1823,18 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
             return;
         }
         [self storeLastAnalysis:res forBoard:boardSnap];
-        MoveExplanation finalExp = MoveExplainer::explainMove(boardSnap, res, oppBefore, oppMove);
+        auto resCopy = std::make_shared<AnalysisResult>(res);
+        auto finalExpCopy = std::make_shared<MoveExplanation>(
+            MoveExplainer::explainMove(boardSnap, *resCopy, oppBefore, oppMove));
+        ChessBoard finalBoardCopy = boardSnap;
         dispatch_async(dispatch_get_main_queue(), ^{
             try {
                 @try {
                     if (self->_analysisSeq.load() != seq || !self->_hasValidBoard.load()) return;
                     CDConfig *liveCfg = [CDConfig sharedConfig];
-                    if (!liveCfg.enabled || ![self shouldShowHintsForBoard:boardSnap config:liveCfg]) return;
+                    if (!liveCfg.enabled || ![self shouldShowHintsForBoard:finalBoardCopy config:liveCfg]) return;
                     self.overlay.hintsActive = YES;
-                    [self.overlay updateAnalysis:res board:boardSnap explanation:finalExp config:liveCfg];
+                    [self.overlay updateAnalysis:*resCopy board:finalBoardCopy explanation:*finalExpCopy config:liveCfg];
                 } @catch (NSException *e) {
                     CDLog(@"ERROR", @"final overlay update exception: %@", e);
                 }

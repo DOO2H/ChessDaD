@@ -534,7 +534,7 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
 
 + (NSString *)buildDiagnosticReportWithJailbreakRoot:(NSString *)jbRoot {
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"=== ChessDaD v1.0.38 Diagnostic Report (%@) ===\n", CDTimestampNow()];
+    [out appendFormat:@"=== ChessDaD v1.0.39 Diagnostic Report (%@) ===\n", CDTimestampNow()];
     [out appendFormat:@"UID=%u EUID=%u Process=%@\n\n", (unsigned)getuid(), (unsigned)geteuid(), CDProcessLabel()];
 
     // 1. Filter plist

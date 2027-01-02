@@ -18,12 +18,23 @@ static void CDInstallWebViewTracker(void) {
     SEL sel = sel_registerName("didMoveToWindow");
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return;
+    Class superCls = class_getSuperclass(cls);
+    Method superMethod = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
     IMP orig = method_getImplementation(m);
+    const char *types = method_getTypeEncoding(m);
     IMP repl = imp_implementationWithBlock(^(id webSelf) {
-        ((void (*)(id, SEL))orig)(webSelf, sel);
-        @try { [CDWebCapture noteWebView:(UIView *)webSelf]; } @catch (NSException *e) { (void)e; }
+        if (orig) ((void (*)(id, SEL))orig)(webSelf, sel);
+        @try {
+            if ([webSelf isKindOfClass:cls]) {
+                [CDWebCapture noteWebView:(UIView *)webSelf];
+            }
+        } @catch (NSException *e) { (void)e; }
     });
-    method_setImplementation(m, repl);
+    if (m != superMethod) {
+        method_setImplementation(m, repl);
+    } else if (types) {
+        class_addMethod(cls, sel, repl, types);
+    }
     gWebTrackerInstalled = YES;
 }
 

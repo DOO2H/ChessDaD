@@ -22,6 +22,7 @@
 #include <atomic>
 #include <memory>
 #include <algorithm>
+#include <cstring>
 #include <sstream>
 #include <mutex>
 #include <sys/stat.h>
@@ -37,10 +38,11 @@ using namespace chessdad;
     std::unique_ptr<StockfishWrapper> _engine;
     PositionTracker                   _tracker;
     ChessBoard                        _currentBoard;
+    ChessBoard                        _lastAnalysisBoard;
     std::optional<ChessBoard>         _boardBeforeOpp;
     std::optional<Move>               _lastOppMove;
     AnalysisResult                    _lastAnalysis;
-    std::mutex                        _analysisLock;
+    std::mutex                        _stateLock; // Guards _currentBoard, _lastAnalysisBoard, _boardBeforeOpp, _lastOppMove, _lastBoardRect, _lastAnalysis
     RGBImage                          _lastSnapshot;
     BoardRect                         _lastBoardRect;
     std::atomic<uint64_t>             _analysisSeq;
@@ -56,9 +58,11 @@ using namespace chessdad;
     std::atomic<bool>                 _resync;
     std::atomic<uint64_t>             _scopeEpoch;
     std::atomic<bool>                 _suspended;
+    std::atomic<bool>                 _inBackground;
     std::atomic<bool>                 _refreshDisplay;
     std::atomic<bool>                 _userActivatedCapture;
     NSTimeInterval                    _lastCaptureTime;
+    NSTimeInterval                    _busySince;
     std::atomic<bool>                 _safeMode;
     std::atomic<int>                  _pendingStages;
     std::atomic<bool>                 _detached;
@@ -68,9 +72,14 @@ using namespace chessdad;
     std::atomic<bool>                 _webCapturePending;
     std::atomic<int>                  _missedBoardFrames;
     std::atomic<int>                  _stableReads;
+    std::atomic<bool>                 _diagMarkerKnownClean;
+    std::atomic<bool>                 _lastDiagEnabled;
     RGBImage                          _lastOCRImage;
     MoveList                          _cachedOCR;
     NSTimeInterval                    _lastOCRTime;
+    NSString                         *_lastEngineConfigKey;
+    BOOL                              _darwinRegistered;
+    BOOL                              _lifecycleRegistered;
 }
 @property (nonatomic, strong) CDModelReader *modelReader;
 @property (nonatomic, strong) CDOverlayWindow *overlay;
@@ -87,8 +96,9 @@ using namespace chessdad;
 - (void)noteCaptureFailure:(NSString *)kind;
 - (void)restoreVisibleHints;
 - (void)keepHintsAfterBadCapture:(NSString *)guardBid;
+- (NSString *)engineConfigKeyForConfig:(CDConfig *)cfg;
 - (void)finishWebSnapshot:(UIImage *)image frame:(CGRect)frame screen:(CGRect)screen reason:(NSString *)reason guardBid:(NSString *)guardBid epoch:(uint64_t)epoch;
-- (void)continueAfterSnapshot:(RGBImage)snap viewBoardFrame:(CGRect)viewBoardFrame uiTexts:(NSMutableArray *)uiTexts model:(chessdad::ModelReadResult)model visionOnly:(BOOL)visionOnly guardBid:(NSString *)guardBid;
+- (void)continueAfterSnapshotPtr:(std::shared_ptr<chessdad::RGBImage>)snapPtr viewBoardFrame:(CGRect)viewBoardFrame uiTexts:(NSMutableArray *)uiTexts model:(chessdad::ModelReadResult)model visionOnly:(BOOL)visionOnly guardBid:(NSString *)guardBid;
 @end
 
 namespace {
@@ -121,14 +131,13 @@ std::string CDString(NSString *s){return s.UTF8String?std::string(s.UTF8String):
 
 bool CDMoveFragment(NSString *text) {
     if(!text.length||text.length>3000)return false;
-    bool allowed=true;
+    static constexpr const char kAllowed[] = "KQRBNOabcdefghx0123456789.=+-#!? \n\t";
     std::string str=CDString(text);
     for(unsigned char c:str) {
         if(c>=128)continue; // bidirectional marks; parser removes known ones
-        std::string chars="KQRBNOabcdefghx0123456789.=+-#!? \n\t";
-        if(chars.find((char)c)==std::string::npos){allowed=false;break;}
+        if(!std::strchr(kAllowed,(char)c)) return false;
     }
-    return allowed;
+    return true;
 }
 
 struct CDText {
@@ -276,10 +285,26 @@ struct SafetyNet {
         if (target < 0.5f) ++negatives;
         else if (negatives > 0) --negatives;
     }
+    void reset() {
+        std::lock_guard<std::mutex> guard(lock);
+        w0 = 0.f; w1 = -1.2f; w2 = -1.2f; b = 1.4f;
+        negatives = 0;
+        skippedCount = 0;
+    }
+    int skippedCount = 0;
     bool shouldSkip(float covered, float missed, float lowMem) {
         std::lock_guard<std::mutex> guard(lock);
-        if (negatives < 3) return false;
-        return eval(covered, missed, lowMem) < 0.38f;
+        if (negatives < 3) { skippedCount = 0; return false; }
+        if (eval(covered, missed, lowMem) < 0.38f) {
+            // Periodically allow a probe frame so returning to a board always recovers.
+            if (++skippedCount >= 4) {
+                skippedCount = 0;
+                return false;
+            }
+            return true;
+        }
+        skippedCount = 0;
+        return false;
     }
 };
 static SafetyNet gSafety;
@@ -299,7 +324,11 @@ static SafetyNet gSafety;
     if ((self = [super init])) {
         _visionQueue = [[CDWorkThread alloc] initWithName:@"com.doo2h.chessdad.vision" stackSize:8 * 1024 * 1024];
         _engineQueue = [[CDWorkThread alloc] initWithName:@"com.doo2h.chessdad.engine" stackSize:8 * 1024 * 1024];
+        // Lazy wrapper: spawns no Stockfish threads and reads no NNUE until initialize() is called.
+        // Creating it once here prevents unique_ptr data races between visionQueue and engineQueue.
+        _engine = std::make_unique<StockfishWrapper>();
         _currentBoard = ChessBoard::startPosition();
+        _lastAnalysisBoard = ChessBoard::startPosition();
         _analysisSeq.store(0);
         _selectedFromSq = -1;
         _lastHoveredToSq = -1;
@@ -312,17 +341,72 @@ static SafetyNet gSafety;
         _resync.store(false);
         _scopeEpoch.store(0);
         _suspended.store(false);
+        _inBackground.store(false);
         _refreshDisplay.store(false);
         _userActivatedCapture.store(false);
         _urgentCapture.store(false);
         _insistTap.store(false);
         _lastCaptureTime = 0;
+        _busySince = 0;
         _safeMode.store(false);
         _pendingStages.store(0);
         _missedBoardFrames.store(0);
+        _diagMarkerKnownClean.store(false);
+        _lastDiagEnabled.store(false);
         _modelReader = [[CDModelReader alloc] init];
     }
     return self;
+}
+
+- (NSString *)engineConfigKeyForConfig:(CDConfig *)cfg {
+    if (!cfg) return @"";
+    return [NSString stringWithFormat:@"p%ld|e%ld|s%ld|t%ld|h%ld|m%ld|mt%ld|d%ld|hs%ld|bs%ld|w%d",
+            (long)cfg.preset, (long)cfg.trainingElo, (long)cfg.skillLevel,
+            (long)cfg.threads, (long)cfg.hashMB, (long)cfg.multiPV,
+            (long)cfg.moveTimeMs, (long)cfg.maxDepth,
+            (long)cfg.hintSide, (long)cfg.blunderSensitivity, cfg.whiteAtBottom ? 1 : 0];
+}
+
+- (void)registerLifecycleObserversForBundle:(NSString *)guardBid {
+    if (_lifecycleRegistered) return;
+    _lifecycleRegistered = YES;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil
+                usingBlock:^(NSNotification *n) {
+        (void)n;
+        [CDLogger clearStageMarkerForBundleID:guardBid];
+    }];
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
+                usingBlock:^(NSNotification *n) {
+        (void)n;
+        self->_inBackground.store(true);
+        if (self->_engine && self->_engineReady.load()) self->_engine->stop();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.pollTimer invalidate];
+            self.pollTimer = nil;
+        });
+    }];
+    [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil
+                usingBlock:^(NSNotification *n) {
+        (void)n;
+        self->_inBackground.store(false);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([CDConfig sharedConfig].enabled && self->_userActivatedCapture.load() && !self->_detached.load()) {
+                gSafety.reset();
+                [self startHeartbeatTimer];
+            }
+        });
+    }];
+    [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil
+                usingBlock:^(NSNotification *n) {
+        (void)n;
+        if (self->_engine && self->_engineReady.load()) self->_engine->stop();
+        [self.visionQueue async:^{
+            self->_lastOCRImage = RGBImage();
+            self->_cachedOCR = {};
+        }];
+        CDLog(@"MEM", @"Received iOS memory warning — released OCR cache & stopped active search");
+    }];
 }
 
 - (void)startIfAllowed {
@@ -349,16 +433,14 @@ static SafetyNet gSafety;
     _safeMode.store(false);
     _strategy.store((int)chosen);
     CDLog(@"HEAL", @"Strategy for %@: %s", guardBid, chessdad::strategyName(chosen));
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil
-                                                  usingBlock:^(NSNotification *n) {
-        (void)n;
-        [CDLogger clearStageMarkerForBundleID:guardBid];
-    }];
+    [self registerLifecycleObserversForBundle:guardBid];
 
     // Load saved calibration for this bundle
     [self loadCalibration];
 
     CDConfig *cfg = [CDConfig sharedConfig];
+    _lastDiagEnabled.store(cfg.diagnosticsEnabled);
+    _lastEngineConfigKey = [self engineConfigKeyForConfig:cfg];
     BOOL visionOnly = [CDScopeGuard isVisionOnlyHost];
     CDLog(@"CTRL", @"startIfAllowed bundle=%@ enabled=%d visionOnly=%d",
           NSBundle.mainBundle.bundleIdentifier ?: @"nil", cfg.enabled ? 1 : 0, visionOnly ? 1 : 0);
@@ -374,7 +456,7 @@ static SafetyNet gSafety;
 
 - (void)initializeEngineAsync {
     CDConfig *cfg = [CDConfig sharedConfig];
-    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load()) {
+    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load() || _inBackground.load()) {
         CDLog(@"ENGINE", @"Gated Stockfish init (enabled=%d validBoard=%d suspended=%d)",
               cfg.enabled ? 1 : 0, _hasValidBoard.load() ? 1 : 0, _suspended.load() ? 1 : 0);
         return;
@@ -388,9 +470,8 @@ static SafetyNet gSafety;
             self->_engineInitInFlight.store(false);
             return;
         }
-        self->_engine = std::make_unique<StockfishWrapper>();
         NSString *nnue = [CDPaths resolvedNNUEPath];
-        bool ready = self->_engine->initialize(nnue ? nnue.UTF8String : "");
+        bool ready = self->_engine && self->_engine->initialize(nnue ? nnue.UTF8String : "");
         self->_engineReady.store(ready);
         self->_engineInitAttempted.store(true);
         self->_engineInitInFlight.store(false);
@@ -461,20 +542,44 @@ static SafetyNet gSafety;
 }
 
 - (void)registerDarwinNotifications {
+    if (_darwinRegistered) return;
+    _darwinRegistered = YES;
     int token1 = 0;
     notify_register_dispatch("com.doo2h.chessdad/prefsChanged", &token1, dispatch_get_main_queue(), ^(int t) {
+        (void)t;
         @try {
             CDConfig *cfg = [CDConfig sharedConfig];
             if (CFAbsoluteTimeGetCurrent() - cfg.lastLocalSaveTime < 0.4) return;
+            NSString *oldEngineKey = self->_lastEngineConfigKey ?: @"";
             [cfg reload];
+            NSString *newEngineKey = [self engineConfigKeyForConfig:cfg];
+            BOOL engineChanged = ![oldEngineKey isEqualToString:newEngineKey];
+            self->_lastEngineConfigKey = newEngineKey;
+            self->_diagMarkerKnownClean.store(false);
+            self->_lastDiagEnabled.store(cfg.diagnosticsEnabled);
+            gSafety.reset();
+
             if (!self.overlay && cfg.enabled) [self attachOverlayWindow];
             [self.overlay applyConfig:cfg];
             if (cfg.enabled) {
                 self->_suspended.store(false);
                 self->_engineErrorShown.store(false);
+                self->_engineInitAttempted.store(false);
+                if (cfg.blunderSensitivity == CDBlunderSensitivityOff) {
+                    [self.overlay hideBlunderWarning];
+                }
                 if (self->_userActivatedCapture.load()) {
                     [self startHeartbeatTimer];
-                    [self performCaptureCycle];
+                    if (engineChanged && self->_hasValidBoard.load()) {
+                        self->_refreshDisplay.store(true);
+                        [self.visionQueue async:^{
+                            if (self->_hasValidBoard.load() && !self->_suspended.load()) {
+                                [self triggerAnalysisForCurrentBoard];
+                            }
+                        }];
+                    } else {
+                        [self restoreVisibleHints];
+                    }
                 }
             } else {
                 [self suspendAnalysis];
@@ -485,6 +590,12 @@ static SafetyNet gSafety;
     });
     int token2 = 0;
     notify_register_dispatch("com.doo2h.chessdad/recalibrate", &token2, dispatch_get_main_queue(), ^(int t) {
+        (void)t;
+        if (![CDConfig sharedConfig].enabled || self->_detached.load() || self->_safeMode.load()) return;
+        gSafety.reset();
+        self->_userActivatedCapture.store(true);
+        self->_suspended.store(false);
+        [self startHeartbeatTimer];
         [self overlayDidRequestCalibrate];
     });
 }
@@ -609,8 +720,12 @@ static SafetyNet gSafety;
         // OCR may return the logical string in a different order from the visual RTL strip.
         // Word boxes recover the order actually displayed.
         NSString *string=candidate.string;
-        NSRegularExpression *regex=[NSRegularExpression regularExpressionWithPattern:@"\\S+" options:0 error:nil];
-        for(NSTextCheckingResult *match in [regex matchesInString:string options:0 range:NSMakeRange(0,string.length)]) {
+        static NSRegularExpression *wordRegex = nil;
+        static dispatch_once_t regexOnce;
+        dispatch_once(&regexOnce, ^{
+            wordRegex = [NSRegularExpression regularExpressionWithPattern:@"\\S+" options:0 error:nil];
+        });
+        for(NSTextCheckingResult *match in [wordRegex matchesInString:string options:0 range:NSMakeRange(0,string.length)]) {
             VNRectangleObservation *box=[candidate boundingBoxForRange:match.range error:nil];
             if(!box)continue;
             CGRect wb=box.boundingBox;
@@ -662,33 +777,49 @@ static SafetyNet gSafety;
 
 - (void)restoreVisibleHints {
     if (_suspended.load() || _detached.load()) return;
-    AnalysisResult saved = [self copyLastAnalysis];
+    AnalysisResult saved;
+    ChessBoard savedBoard;
+    std::optional<ChessBoard> oppBefore;
+    std::optional<Move> oppMove;
+    BoardRect savedRect;
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        saved = _lastAnalysis;
+        savedBoard = _lastAnalysisBoard;
+        oppBefore = _boardBeforeOpp;
+        oppMove = _lastOppMove;
+        savedRect = _lastBoardRect;
+    }
     if (saved.lines.empty()) return;
     _hasValidBoard.store(true);
     void (^apply)(void) = ^{
         if (!self.overlay) [self attachOverlayWindow];
         if (!self.overlay) return;
         CDConfig *cfg = [CDConfig sharedConfig];
-        if (self->_lastBoardRect.valid()) {
-            BoardRect r = self->_lastBoardRect;
-            self.overlay.boardFrame = CGRectMake(r.x, r.y, r.size, r.size);
+        if (!cfg.enabled) return;
+        if (savedRect.valid()) {
+            self.overlay.boardFrame = CGRectMake(savedRect.x, savedRect.y, savedRect.size, savedRect.size);
         }
-        MoveExplanation exp = MoveExplainer::explainMove(self->_currentBoard, saved,
-                                                          self->_boardBeforeOpp, self->_lastOppMove);
-        [self.overlay updateAnalysis:saved board:self->_currentBoard explanation:exp config:cfg];
+        if (![self shouldShowHintsForBoard:savedBoard config:cfg]) {
+            [self.overlay showWaitingForTurn:(savedBoard.sideToMove == Color::White) config:cfg];
+            return;
+        }
+        MoveExplanation exp = MoveExplainer::explainMove(savedBoard, saved, oppBefore, oppMove);
+        [self.overlay updateAnalysis:saved board:savedBoard explanation:exp config:cfg];
     };
     if ([NSThread isMainThread]) apply();
     else dispatch_async(dispatch_get_main_queue(), apply);
 }
 
 - (AnalysisResult)copyLastAnalysis {
-    std::lock_guard<std::mutex> lock(_analysisLock);
+    std::lock_guard<std::mutex> lock(_stateLock);
     return _lastAnalysis;
 }
 
-- (void)storeLastAnalysis:(const AnalysisResult &)res {
-    std::lock_guard<std::mutex> lock(_analysisLock);
+- (void)storeLastAnalysis:(const AnalysisResult &)res forBoard:(const ChessBoard &)board {
+    std::lock_guard<std::mutex> lock(_stateLock);
     _lastAnalysis = res;
+    _lastAnalysisBoard = board;
 }
 
 - (BOOL)hostIsCovered:(UIWindow *)host {
@@ -727,48 +858,55 @@ static SafetyNet gSafety;
         dispatch_async(dispatch_get_main_queue(), ^{ [self performCaptureCycle]; });
         return;
     }
-    if (!self.started || !_userActivatedCapture.load() || _safeMode.load()) return;
+    if (!self.started || !_userActivatedCapture.load() || _safeMode.load() || _inBackground.load() || _detached.load()) return;
     BOOL urgent = _urgentCapture.exchange(false);
     NSTimeInterval now = CACurrentMediaTime();
-    // If a capture never clears its flag, every later frame is skipped and the hints freeze.
-    static NSTimeInterval busySince = 0;
     if (_visionBusy.load()) {
-        if (busySince == 0) busySince = now;
-        if (now - busySince > 2.0) {
-            _visionBusy.store(false);
+        if (_busySince == 0) _busySince = now;
+        // Only recover stuck WebKit snapshots after timeout; never pile up extra multi-MB frames on visionQueue.
+        if (_webCapturePending.load() && now - _busySince > 3.5) {
             _webCapturePending.store(false);
-            busySince = 0;
+            _visionBusy.store(false);
+            _busySince = 0;
         } else {
             if (urgent) [self restoreVisibleHints];
             return;
         }
     } else {
-        busySince = 0;
+        _busySince = 0;
     }
     int stable = _stableReads.load();
     int missedNow = _missedBoardFrames.load();
-    // A paywall, menu or ad is not a board. Sampling it every frame freezes the app.
-    NSTimeInterval minGap = (missedNow >= 2) ? 1.20 : ((stable >= 2) ? 0.35 : 0.18);
+    // A paywall, menu or ad is not a board. Sampling it every frame slows the app.
+    NSTimeInterval minGap = (missedNow >= 2) ? 1.0 : ((stable >= 2) ? 0.38 : 0.20);
     if (!urgent && _lastCaptureTime > 0 && (now - _lastCaptureTime) < minGap) return;
     _lastCaptureTime = now;
 
     CDLogBreadcrumb(@"capture.timer.fire");
     CDConfig *cfg = [CDConfig sharedConfig];
-    if(!cfg.diagnosticsEnabled) {
-        NSString *marker=[[CDPaths diagnosticsDir] stringByAppendingPathComponent:@".captured"];
-        if([NSFileManager.defaultManager fileExistsAtPath:marker])
+    BOOL diagOn = cfg.diagnosticsEnabled;
+    if (!diagOn && (_lastDiagEnabled.exchange(false) || !_diagMarkerKnownClean.load())) {
+        NSString *marker = [[CDPaths diagnosticsDir] stringByAppendingPathComponent:@".captured"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:marker]) {
             [NSFileManager.defaultManager removeItemAtPath:marker error:nil];
+        }
+        _diagMarkerKnownClean.store(true);
+    } else if (diagOn) {
+        _lastDiagEnabled.store(true);
+        _diagMarkerKnownClean.store(false);
     }
     if (!cfg.enabled) {
         [self suspendAnalysis];
         return;
     }
+    float lowMem = 0.f;
 #ifdef __APPLE__
     size_t avail = os_proc_available_memory();
     if (avail > 0 && avail < (64ull * 1024ull * 1024ull)) {
         if (urgent) [self restoreVisibleHints];
         return;
     }
+    if (avail > 0 && avail < (80ull * 1024ull * 1024ull)) lowMem = 1.f;
 #endif
     CDLogBreadcrumb(@"capture.host.window");
     UIWindow *host = [CDBoardCapture findHostGameWindow];
@@ -784,11 +922,6 @@ static SafetyNet gSafety;
     }
     {
         float missedN = std::min(1.f, _missedBoardFrames.load() / 6.f);
-        float lowMem = 0.f;
-#ifdef __APPLE__
-        size_t left = os_proc_available_memory();
-        if (left > 0 && left < (80ull * 1024ull * 1024ull)) lowMem = 1.f;
-#endif
         if (gSafety.shouldSkip(0.f, missedN, lowMem)) {
             CDLogBreadcrumb(@"capture.safety.skip");
             if (urgent) [self restoreVisibleHints];
@@ -805,6 +938,7 @@ static SafetyNet gSafety;
     }
     _suspended.store(false);
     if(_visionBusy.exchange(true))return;
+    _busySince = now;
     NSString *guardBid = NSBundle.mainBundle.bundleIdentifier ?: @"unknown";
 
     chessdad::Strategy strategy = (chessdad::Strategy)_strategy.load();
@@ -813,9 +947,6 @@ static SafetyNet gSafety;
         _strategy.store((int)strategy);
     }
     BOOL useReflection = (strategy == chessdad::Strategy::NativeReflection) && !visionOnly;
-    // A React Native host is not a web board. Trying WKWebView on every frame walks
-    // the view tree on the main thread and stalls the app. Only snapshot a web view
-    // when one actually exists, or when that strategy was selected on purpose.
     BOOL useWeb = (strategy == chessdad::Strategy::WebViewSnapshot);
     BOOL browser = [CDScopeGuard isBrowserHost];
     if (browser) useWeb = YES;
@@ -832,7 +963,7 @@ static SafetyNet gSafety;
     }
 
     if (useWeb) {
-        if (_webCapturePending.exchange(true)) { _visionBusy.store(false); return; }
+        if (_webCapturePending.exchange(true)) { _visionBusy.store(false); _busySince = 0; return; }
         [CDLogger markStageInProgress:@"capture.snapshot.web" bundleID:guardBid];
         CDLogBreadcrumb(@"capture.snapshot.web.begin");
         NSString *why = nil;
@@ -846,9 +977,9 @@ static SafetyNet gSafety;
             CDLog(@"SKIP", @"WKWebView snapshot not started (%@) — trying silent window fallback", why ?: @"unknown");
             if (![CDAppProfile windowSnapshotCrashedForBundleID:guardBid] && !browser) {
                 [CDLogger markStageInProgress:@"capture.snapshot" bundleID:guardBid];
-                RGBImage fallbackSnap = [CDBoardCapture captureWindowRGB:host];
-                if (fallbackSnap.valid() && !CDImageIsBlank(fallbackSnap)) {
-                    [self continueAfterSnapshot:fallbackSnap viewBoardFrame:viewBoardFrame uiTexts:[NSMutableArray array] model:chessdad::ModelReadResult() visionOnly:visionOnly guardBid:guardBid];
+                auto fallbackSnap = std::make_shared<RGBImage>([CDBoardCapture captureWindowRGB:host]);
+                if (fallbackSnap->valid() && !CDImageIsBlank(*fallbackSnap)) {
+                    [self continueAfterSnapshotPtr:fallbackSnap viewBoardFrame:viewBoardFrame uiTexts:[NSMutableArray array] model:chessdad::ModelReadResult() visionOnly:visionOnly guardBid:guardBid];
                     return;
                 }
                 CDLog(@"SKIP", @"Window fallback blank or empty");
@@ -860,8 +991,8 @@ static SafetyNet gSafety;
 
     [CDLogger markStageInProgress:@"capture.snapshot" bundleID:guardBid];
     CDLogBreadcrumb(@"capture.snapshot.begin");
-    RGBImage snap = [CDBoardCapture captureWindowRGB:host];
-    BOOL blank = !snap.valid() || CDImageIsBlank(snap);
+    auto snap = std::make_shared<RGBImage>([CDBoardCapture captureWindowRGB:host]);
+    BOOL blank = !snap->valid() || CDImageIsBlank(*snap);
     CDLogBreadcrumb(!blank ? @"capture.snapshot.ok" : @"capture.snapshot.empty");
     if (blank) {
         CDLog(@"SKIP", @"Window snapshot empty (strategy=%s)", chessdad::strategyName(strategy));
@@ -869,11 +1000,15 @@ static SafetyNet gSafety;
         return;
     }
 
-    [self continueAfterSnapshot:snap viewBoardFrame:viewBoardFrame uiTexts:[NSMutableArray array] model:chessdad::ModelReadResult() visionOnly:visionOnly guardBid:guardBid];
+    [self continueAfterSnapshotPtr:snap viewBoardFrame:viewBoardFrame uiTexts:[NSMutableArray array] model:chessdad::ModelReadResult() visionOnly:visionOnly guardBid:guardBid];
 }
 
 
-- (void)continueAfterSnapshot:(RGBImage)snap viewBoardFrame:(CGRect)viewBoardFrame uiTexts:(NSMutableArray *)uiTexts model:(chessdad::ModelReadResult)model visionOnly:(BOOL)visionOnly guardBid:(NSString *)guardBid {
+- (void)continueAfterSnapshotPtr:(std::shared_ptr<chessdad::RGBImage>)snapPtr viewBoardFrame:(CGRect)viewBoardFrame uiTexts:(NSMutableArray *)uiTexts model:(chessdad::ModelReadResult)model visionOnly:(BOOL)visionOnly guardBid:(NSString *)guardBid {
+    if (!snapPtr || !snapPtr->valid()) {
+        [self keepHintsAfterBadCapture:guardBid];
+        return;
+    }
     CDConfig *cfg = [CDConfig sharedConfig];
     chessdad::Strategy strategy = (chessdad::Strategy)_strategy.load();
     BOOL useReflection = (strategy == chessdad::Strategy::NativeReflection) && !visionOnly;
@@ -943,11 +1078,7 @@ static SafetyNet gSafety;
     [CDLogger markStageInProgress:@"capture.vision.detect" bundleID:guardBid];
 
     [self.visionQueue async:^{
-        if(self->_scopeEpoch.load()!=epoch||self->_suspended.load()) {
-            self->_visionBusy.store(false);
-            if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
-            return;
-        }
+        const RGBImage& snap = *snapPtr;
         if(self->_scopeEpoch.load()!=epoch||self->_suspended.load()) {
             self->_visionBusy.store(false);
             if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
@@ -1015,12 +1146,13 @@ static SafetyNet gSafety;
             return;
         }
         CDLogBreadcrumb(result.accepted ? @"capture.vision.detect.board" : @"capture.vision.detect.none");
-        gSafety.learn(0.f, result.accepted ? 0.f : std::min(1.f, self->_missedBoardFrames.load() / 6.f), 0.f, result.accepted ? 1.f : 0.f);
         if (result.accepted) {
+            gSafety.learn(0.f, 0.f, 0.f, 1.f);
             self->_missedBoardFrames.store(0);
             self->_stableReads.store(result.changed ? 0 : std::min(8, self->_stableReads.load() + 1));
             [CDAppProfile noteSuccessForBundleID:guardBid];
-        } else {
+        } else if (result.reason != "piece moving") {
+            gSafety.learn(0.f, std::min(1.f, self->_missedBoardFrames.load() / 6.f), 0.f, 0.f);
             self->_stableReads.store(0);
         }
 
@@ -1035,28 +1167,29 @@ static SafetyNet gSafety;
         }
         if(!result.accepted) {
             BOOL haveHints = ![self copyLastAnalysis].lines.empty();
-            // The rectangle is still there; only the piece read failed. Keeping the
-            // arrows here must not count as a miss, or they disappear while the
-            // board is on screen. The next accepted position replaces them.
-            if (result.rect.valid() && haveHints) {
-                dispatch_async(dispatch_get_main_queue(), ^{ [self restoreVisibleHints]; });
+            // While a piece is animating or the board rect is still visible, keep arrows steady without counting a miss.
+            if ((result.reason == "piece moving" || result.rect.valid()) && haveHints) {
                 self->_visionBusy.store(false);
                 if(self->_pendingStages.fetch_sub(1)==1)[CDLogger clearStageMarkerForBundleID:guardBid];
                 return;
             }
             int missed = self->_missedBoardFrames.fetch_add(1) + 1;
-            // Keep arrows through drags and blank frames. Only drop them after a long absence.
-            int limit = haveHints ? 90 : 8;
+            // Keep arrows across brief glitches, then clear once the board is genuinely gone (~15s w/ backoff).
+            int limit = haveHints ? 16 : 8;
             if (haveHints && missed < limit) {
                 dispatch_async(dispatch_get_main_queue(), ^{ [self restoreVisibleHints]; });
             } else if (force || missed >= limit) {
                 ++self->_analysisSeq;
                 self->_hasValidBoard.store(false);
+                {
+                    std::lock_guard<std::mutex> lock(self->_stateLock);
+                    self->_lastAnalysis = AnalysisResult{};
+                }
                 uint64_t seq=self->_analysisSeq.load();
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if(self->_analysisSeq.load()==seq)[self.overlay clearBoardOverlay];
                     if(force && !haveHints) {
-                        BOOL ar=cfg.language==0;
+                        BOOL ar=([CDConfig sharedConfig].language==0);
                         [self.overlay showStatusToast:ar?@"ابدأ مباراة جديدة لمعايرة الرقعة":@"Show the starting position to calibrate"];
                     }
                 });
@@ -1066,13 +1199,15 @@ static SafetyNet gSafety;
             return;
         }
 
-        self->_currentBoard=self->_tracker.board;
+        {
+            std::lock_guard<std::mutex> lock(self->_stateLock);
+            self->_currentBoard = self->_tracker.board;
+            self->_lastBoardRect = result.rect;
+        }
         self->_hasValidBoard.store(true);
         BoardRect rect=result.rect;
         BOOL white=result.whiteAtBottom;
         self->_pendingStages.fetch_add(1);
-        // Marker must not stay on capture.vision.detect: that label made auto-heal
-        // drop the app into screen-only-manual after a crash in this section.
         [CDLogger markStageInProgress:@"capture.result.dispatch" bundleID:guardBid];
         CDLogBreadcrumb(@"capture.result.dispatch");
         int rectX = rect.x, rectY = rect.y, rectSize = rect.size;
@@ -1080,7 +1215,6 @@ static SafetyNet gSafety;
             [CDLogger markStageInProgress:@"capture.overlay.draw" bundleID:guardBid];
             CDLogBreadcrumb(@"capture.overlay.draw.begin");
             if (self.overlay && rectSize >= 64) {
-                self->_lastBoardRect = rect;
                 self.overlay.boardFrame=CGRectMake(rectX,rectY,rectSize,rectSize);
                 CDConfig *live=[CDConfig sharedConfig];
                 if(live.whiteAtBottom!=white) {
@@ -1097,9 +1231,11 @@ static SafetyNet gSafety;
         });
 
         if(result.newGame) {
-            self->_boardBeforeOpp.reset();
-            self->_lastOppMove.reset();
-            // newGame() stops the search itself. Calling stop() here races the engine thread.
+            {
+                std::lock_guard<std::mutex> lock(self->_stateLock);
+                self->_boardBeforeOpp.reset();
+                self->_lastOppMove.reset();
+            }
             [self.engineQueue async:^{ if(self->_engine && self->_engineReady.load()) self->_engine->newGame(); }];
             dispatch_async(dispatch_get_main_queue(), ^{[self.overlay hideBlunderWarning];});
         } else if(!result.moves.empty()) {
@@ -1110,11 +1246,14 @@ static SafetyNet gSafety;
                 for(size_t i=0;i+1<result.moves.size();++i)prev=prev.applyMove(result.moves[i]);
                 Move last=result.moves.back();
                 Color userColor=white?Color::White:Color::Black;
-                if(prev.sideToMove==userColor&&cfg.blunderSensitivity!=CDBlunderSensitivityOff&&![self copyLastAnalysis].lines.empty()) {
+                if(prev.sideToMove==userColor&&[CDConfig sharedConfig].blunderSensitivity!=CDBlunderSensitivityOff&&![self copyLastAnalysis].lines.empty()) {
                     [self checkPostMoveBlunder:prev playedMove:last];
                 } else {
-                    self->_boardBeforeOpp=prev;
-                    self->_lastOppMove=last;
+                    {
+                        std::lock_guard<std::mutex> lock(self->_stateLock);
+                        self->_boardBeforeOpp=prev;
+                        self->_lastOppMove=last;
+                    }
                     dispatch_async(dispatch_get_main_queue(), ^{[self.overlay hideBlunderWarning];});
                 }
             }
@@ -1148,15 +1287,23 @@ static SafetyNet gSafety;
 
 - (void)triggerAnalysisForCurrentBoard {
     CDConfig *cfg = [CDConfig sharedConfig];
-    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load()) return;
+    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load() || _inBackground.load()) return;
 
-    ChessBoard boardSnap = _currentBoard;
+    ChessBoard boardSnap;
+    std::optional<ChessBoard> oppBefore;
+    std::optional<Move> oppMove;
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        boardSnap = _currentBoard;
+        oppBefore = _boardBeforeOpp;
+        oppMove   = _lastOppMove;
+    }
     if (![self shouldShowHintsForBoard:boardSnap config:cfg]) {
         uint64_t seq = ++_analysisSeq;
         BOOL whiteTurn = (boardSnap.sideToMove == Color::White);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self->_analysisSeq.load() != seq || !self->_hasValidBoard.load()) return;
-            [self.overlay showWaitingForTurn:whiteTurn config:cfg];
+            [self.overlay showWaitingForTurn:whiteTurn config:[CDConfig sharedConfig]];
         });
         return;
     }
@@ -1170,31 +1317,32 @@ static SafetyNet gSafety;
 
     uint64_t seq = ++_analysisSeq;
     std::string fen = boardSnap.toFEN();
-    auto oppBefore = _boardBeforeOpp;
-    auto oppMove   = _lastOppMove;
     EngineConfig eCfg = [cfg toEngineConfigApplyingThermalCap:YES];
 
-    // Interrupt only a search that is already inside go(). stop() ignores the
-    // engine while callbacks are being installed, which is what SIGSEGV'd here.
+    // Interrupt only a search that is already inside go().
     if (self->_engine) self->_engine->stop();
     [self.engineQueue async:^{
-        if (self->_analysisSeq.load() != seq) return;
+        if (self->_analysisSeq.load() != seq || self->_inBackground.load()) return;
         AnalysisResult res = self->_engine->analyzePosition(fen, eCfg, ^(const AnalysisResult& prog) {
             if (self->_analysisSeq.load() != seq) return;
             MoveExplanation exp = MoveExplainer::explainMove(boardSnap, prog, oppBefore, oppMove);
             dispatch_async(dispatch_get_main_queue(), ^{
-                if(self->_analysisSeq.load()!=seq||!self->_hasValidBoard.load())return;
-                [self.overlay updateAnalysis:prog board:boardSnap explanation:exp config:cfg];
+                if (self->_analysisSeq.load() != seq || !self->_hasValidBoard.load()) return;
+                CDConfig *liveCfg = [CDConfig sharedConfig];
+                if (!liveCfg.enabled || ![self shouldShowHintsForBoard:boardSnap config:liveCfg]) return;
+                [self.overlay updateAnalysis:prog board:boardSnap explanation:exp config:liveCfg];
             });
         });
 
         if (self->_analysisSeq.load() != seq) return;
         if (res.lines.empty()) return;
-        [self storeLastAnalysis:res];
+        [self storeLastAnalysis:res forBoard:boardSnap];
         MoveExplanation finalExp = MoveExplainer::explainMove(boardSnap, res, oppBefore, oppMove);
         dispatch_async(dispatch_get_main_queue(), ^{
-            if(self->_analysisSeq.load()!=seq||!self->_hasValidBoard.load())return;
-            [self.overlay updateAnalysis:res board:boardSnap explanation:finalExp config:cfg];
+            if (self->_analysisSeq.load() != seq || !self->_hasValidBoard.load()) return;
+            CDConfig *liveCfg = [CDConfig sharedConfig];
+            if (!liveCfg.enabled || ![self shouldShowHintsForBoard:boardSnap config:liveCfg]) return;
+            [self.overlay updateAnalysis:res board:boardSnap explanation:finalExp config:liveCfg];
         });
     }];
 }
@@ -1209,12 +1357,17 @@ static SafetyNet gSafety;
     int sq = [CDBoardCapture squareForPoint:pt inBoardFrame:self.overlay.boardFrame whiteAtBottom:cfg.whiteAtBottom];
     if (sq < 0) return;
 
+    ChessBoard b;
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        b = _currentBoard;
+    }
     Color userColor = cfg.whiteAtBottom ? Color::White : Color::Black;
-    Piece p = _currentBoard.at(sq);
-    if (pieceColor(p) == userColor && _currentBoard.sideToMove == userColor) {
+    Piece p = b.at(sq);
+    if (pieceColor(p) == userColor && b.sideToMove == userColor) {
         _selectedFromSq = sq;
         _lastHoveredToSq = -1;
-    } else if (_selectedFromSq >= 0 && _currentBoard.sideToMove == userColor) {
+    } else if (_selectedFromSq >= 0 && b.sideToMove == userColor) {
         // Tap-to-move: user tapped a target square after previously selecting a piece
         [self evaluatePreMoveCandidateFrom:_selectedFromSq to:sq];
     }
@@ -1242,10 +1395,15 @@ static SafetyNet gSafety;
 
 - (void)evaluatePreMoveCandidateFrom:(int)fromSq to:(int)toSq {
     CDConfig *cfg = [CDConfig sharedConfig];
-    AnalysisResult saved = [self copyLastAnalysis];
+    AnalysisResult saved;
+    ChessBoard b;
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        saved = _lastAnalysis;
+        b = _currentBoard;
+    }
     if (cfg.blunderSensitivity == CDBlunderSensitivityOff || saved.lines.empty()) return;
 
-    ChessBoard b = _currentBoard;
     std::string uci = squareToStr(fromSq) + squareToStr(toSq);
     auto maybeMv = b.parseUCI(uci);
     if (!maybeMv) {
@@ -1261,7 +1419,7 @@ static SafetyNet gSafety;
         if (l.bestMove() == cand.toUCI()) {
             BlunderWarning w = MoveExplainer::classifyBlunder(b, cand, bestLine, l, [cfg toBlunderThresholds]);
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self.overlay showBlunderWarning:w config:cfg];
+                [self.overlay showBlunderWarning:w config:[CDConfig sharedConfig]];
             });
             return;
         }
@@ -1277,7 +1435,7 @@ static SafetyNet gSafety;
         if (!candLine) return;
         BlunderWarning w = MoveExplainer::classifyBlunder(b, cand, bestLine, *candLine, thresh);
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self.overlay showBlunderWarning:w config:cfg];
+            [self.overlay showBlunderWarning:w config:[CDConfig sharedConfig]];
         });
     }];
 }
@@ -1301,7 +1459,7 @@ static SafetyNet gSafety;
         BlunderWarning w = MoveExplainer::classifyBlunder(bCopy, mCopy, bestLine, *candLine, thresh);
         if (w.severity != BlunderSeverity::None) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self.overlay showBlunderWarning:w config:cfg];
+                [self.overlay showBlunderWarning:w config:[CDConfig sharedConfig]];
             });
         }
     }];
@@ -1365,9 +1523,9 @@ static SafetyNet gSafety;
         if (![CDAppProfile windowSnapshotCrashedForBundleID:guardBid] && ![CDScopeGuard forbidsWindowDrawing]) {
             UIWindow *host = [CDBoardCapture findHostGameWindow];
             if (host) {
-                RGBImage fallbackSnap = [CDBoardCapture captureWindowRGB:host];
-                if (fallbackSnap.valid() && !CDImageIsBlank(fallbackSnap)) {
-                    [self continueAfterSnapshot:fallbackSnap viewBoardFrame:CGRectZero uiTexts:[NSMutableArray array] model:chessdad::ModelReadResult() visionOnly:YES guardBid:guardBid];
+                auto fallbackSnap = std::make_shared<RGBImage>([CDBoardCapture captureWindowRGB:host]);
+                if (fallbackSnap->valid() && !CDImageIsBlank(*fallbackSnap)) {
+                    [self continueAfterSnapshotPtr:fallbackSnap viewBoardFrame:CGRectZero uiTexts:[NSMutableArray array] model:chessdad::ModelReadResult() visionOnly:YES guardBid:guardBid];
                     return;
                 }
             }
@@ -1376,8 +1534,8 @@ static SafetyNet gSafety;
         return;
     }
     CDLogBreadcrumb(@"capture.snapshot.web.ok");
-    RGBImage snap = [CDWebCapture screenImageFromWebSnapshot:image frame:frame screen:screen];
-    if (!snap.valid() || CDImageIsBlank(snap)) {
+    auto snap = std::make_shared<RGBImage>([CDWebCapture screenImageFromWebSnapshot:image frame:frame screen:screen]);
+    if (!snap->valid() || CDImageIsBlank(*snap)) {
         CDLogBreadcrumb(@"capture.snapshot.web.empty");
         [self keepHintsAfterBadCapture:guardBid];
         return;
@@ -1385,12 +1543,16 @@ static SafetyNet gSafety;
     CDLogBreadcrumb(@"capture.snapshot.ok");
     NSMutableArray *uiTexts = [NSMutableArray array];
     chessdad::ModelReadResult model;
-    [self continueAfterSnapshot:snap viewBoardFrame:CGRectZero uiTexts:uiTexts model:model visionOnly:YES guardBid:guardBid];
+    [self continueAfterSnapshotPtr:snap viewBoardFrame:CGRectZero uiTexts:uiTexts model:model visionOnly:YES guardBid:guardBid];
 }
 
 #pragma mark - CDOverlayActionDelegate
 
 - (void)overlayDidTapFloatingButton {
+    [self overlayDidTapFloatingButton:YES];
+}
+
+- (void)overlayDidTapFloatingButton:(BOOL)openingMenu {
     if (_safeMode.load()) {
         BOOL ar = ([CDConfig sharedConfig].language == 0);
         NSString *stage = [CDLogger safeModeStageForBundleID:NSBundle.mainBundle.bundleIdentifier ?: @"unknown"] ?: @"?";
@@ -1405,16 +1567,21 @@ static SafetyNet gSafety;
         return;
     }
     if (_userActivatedCapture.load()) {
-        // Show the last arrows immediately. Do not count this tap as a failed capture.
         _insistTap.store(false);
-        CDLogBreadcrumb(@"user.manual.capture");
+        gSafety.reset();
         [self restoreVisibleHints];
-        _urgentCapture.store(true);
-        _missedBoardFrames.store(0);
-        dispatch_async(dispatch_get_main_queue(), ^{ [self performCaptureCycle]; });
+        // Do not interrupt running Stockfish analysis just to open the live controls menu.
+        // In ManualTap mode or when closing/re-tapping, refresh the board capture.
+        if ((chessdad::Strategy)_strategy.load() == chessdad::Strategy::ManualTap || !openingMenu) {
+            CDLogBreadcrumb(@"user.manual.capture");
+            _urgentCapture.store(true);
+            _missedBoardFrames.store(0);
+            dispatch_async(dispatch_get_main_queue(), ^{ [self performCaptureCycle]; });
+        }
         return;
     }
     if (!_userActivatedCapture.exchange(true)) {
+        gSafety.reset();
         CDLogBreadcrumb(@"user.armed.capture");
         CDLog(@"CTRL", @"User tapped floating button — capture armed (visionOnly=%d)",
               [CDScopeGuard isVisionOnlyHost] ? 1 : 0);
@@ -1433,20 +1600,35 @@ static SafetyNet gSafety;
         return;
     }
     if (_safeMode.load()) return;
+    NSString *oldEngineKey = _lastEngineConfigKey ?: @"";
+    NSString *newEngineKey = [self engineConfigKeyForConfig:config];
+    BOOL engineChanged = ![oldEngineKey isEqualToString:newEngineKey];
+    _lastEngineConfigKey = newEngineKey;
+    gSafety.reset();
+
     _userActivatedCapture.store(true);
     _suspended.store(false);
     _engineErrorShown.store(false);
     _engineInitAttempted.store(false);
+    if (config.blunderSensitivity == CDBlunderSensitivityOff) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self.overlay hideBlunderWarning]; });
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self.overlay) [self attachOverlayWindow];
         [self startHeartbeatTimer];
-        [self performCaptureCycle];
-    });
-    [self.visionQueue async:^{
-        if (self->_hasValidBoard.load()) {
-            [self triggerAnalysisForCurrentBoard];
+        if (!self->_hasValidBoard.load()) {
+            [self performCaptureCycle];
+        } else if (!engineChanged) {
+            [self restoreVisibleHints];
         }
-    }];
+    });
+    if (engineChanged) {
+        [self.visionQueue async:^{
+            if (self->_hasValidBoard.load()) {
+                [self triggerAnalysisForCurrentBoard];
+            }
+        }];
+    }
 }
 
 - (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom {
@@ -1471,6 +1653,10 @@ static SafetyNet gSafety;
     _missedBoardFrames.store(0);
     ++_analysisSeq;
     _hasValidBoard.store(false);
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        _lastAnalysis = AnalysisResult{};
+    }
     [self.overlay clearBoardOverlay];
     [self scheduleDebouncedCapture:0.05];
     BOOL ar = ([CDConfig sharedConfig].language == 0);

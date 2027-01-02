@@ -1,6 +1,6 @@
 Package: com.doo2h.chessdad
 Name: ChessDaD
-Version: 1.0.33
+Version: 1.0.34
 Architecture: iphoneos-arm
 Description: Real-time chess analysis overlay powered by Stockfish 19 + full NNUE for any selected iOS application.
 Maintainer: DOO2H

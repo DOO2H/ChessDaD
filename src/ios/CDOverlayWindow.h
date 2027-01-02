@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom;
 @optional
 - (void)overlayDidTapFloatingButton;
+- (void)overlayDidTapFloatingButton:(BOOL)openingMenu;
 @end
 
 @interface CDOverlayWindow : UIWindow

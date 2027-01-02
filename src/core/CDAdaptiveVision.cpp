@@ -139,17 +139,13 @@ VisualSquare visual(const RGBImage& im,const BoardRect& r,int col,int row) {
 }
 
 float AdaptiveVision::boardScore(const RGBImage& im,const BoardRect& r) {
-    if(!im.valid()||!r.valid()||r.x<0||r.y<0||r.x+r.size>im.width||r.y+r.size>im.height) return 0;
+    if(!im.valid()||im.channels<3||!r.valid()||r.x<0||r.y<0||r.x+r.size>im.width||r.y+r.size>im.height) return 0;
     float s=r.size/8.f;
     float d=std::max(1.5f,s*0.16f);
     int cross=0;
     for(int j=1;j<8;++j) for(int i=1;i<8;++i)
         if(checker(im,r.x+i*s,r.y+j*s,d)>0.055f) ++cross;
 
-    // Check exterior continuation near the middle of each edge.
-    std::array<RGB,64> corners{};
-    for(int j=0;j<8;++j) for(int i=0;i<8;++i)
-        corners[j*8+i]=px(im,r.x+(i+0.12f)*s,r.y+(j+0.12f)*s);
     int outerMatches=0, outerSamples=0;
     auto outside=[&](float x,float y,const RGB& inside) {
         if(x<0||y<0||x>=im.width||y>=im.height) return;
@@ -306,15 +302,16 @@ BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
     // The board does not move between frames. One score of the previous rectangle
     // replaces the full multi-scale search for as long as that rectangle is still a board.
     if(hint.valid() && hint.x>=0 && hint.y>=0 && hint.x+hint.size<=W && hint.y+hint.size<=H) {
-        // Locked board: classify that rectangle and stop. A paywall used to fall
-        // through into a full-screen search, which is what read the ad.
+        // Locked board: use hysteresis strictly lower than full-search entry (q>=0.50, col>=0.70)
+        // so a board just accepted by full search cannot immediately fail on the very next frame.
         float q=boardScore(im, hint);
         float col=twoColorFit(im, hint);
         float cont=outsideContinuation(im, hint);
-        bool geo=q>=0.58f && cont<0.45f && col>=0.70f;
+        bool strongGeo = q>=0.58f && cont<0.45f && col>=0.72f;
+        bool holdGeo   = q>=0.46f && cont<0.50f && col>=0.64f;
         float p=gBoardNet.score(im, hint);
-        if(geo && (gBoardNet.seen<8 || p>=0.35f)) {
-            if(gBoardNet.seen<24 || p<0.85f) gBoardNet.learn(im, hint, 1.f);
+        if(strongGeo || (holdGeo && (gBoardNet.seen<8 || p>=0.30f))) {
+            if(strongGeo && (gBoardNet.seen<24 || p<0.85f)) gBoardNet.learn(im, hint, 1.f);
             return hint;
         }
         if(q<0.30f && col<0.40f) gBoardNet.learn(im, hint, 0.f);

@@ -15,6 +15,9 @@ bool sameRect(const BoardRect& a,const BoardRect& b) {
 // A piece arriving or leaving changes it a lot, on a light or a dark theme.
 void squareSignature(const RGBImage& im,const BoardRect& r,
                      std::array<uint8_t,64>& mean,std::array<uint8_t,64>& contrast) {
+    if(!im.valid() || im.channels < 3 || !r.valid()) {
+        mean.fill(0); contrast.fill(0); return;
+    }
     float sq=r.size/8.f;
     static constexpr float kIn[4][2]={{0.42f,0.42f},{0.58f,0.42f},{0.42f,0.58f},{0.58f,0.58f}};
     static constexpr float kBg[4][2]={{0.22f,0.22f},{0.78f,0.22f},{0.22f,0.78f},{0.78f,0.78f}};
@@ -22,6 +25,7 @@ void squareSignature(const RGBImage& im,const BoardRect& r,
         int ix=std::clamp((int)(r.x+(col+fx)*sq),0,im.width-1);
         int iy=std::clamp((int)(r.y+(row+fy)*sq),0,im.height-1);
         size_t i=((size_t)iy*im.width+ix)*im.channels;
+        if(i+2>=im.data.size()) return 0;
         return (im.data[i]+im.data[i+1]+im.data[i+2])/3;
     };
     for(int row=0;row<8;++row) for(int col=0;col<8;++col) {
@@ -314,8 +318,6 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
     out.previous=board;
     auto refuse=[&](const char* why) {
         displayed_=false;
-        // A wrong rectangle used to stay locked, so later frames never searched again
-        // and the arrows stayed on the old move.
         if (++badReads_ >= 4) {
             lastRect = BoardRect();
             haveSig_ = false;
@@ -494,8 +496,7 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
             selected=resolve(im,*arraySquares,in,out);
             out.source="application board array";
         } else {
-            // Do not lock the previous position. A failed read used to return
-            // accepted/unchanged, so the arrows stayed on the old move forever.
+            // Keep tracking transiently through highlights/drags; reset after repeated misses.
             return refuse("low-confidence board reading");
         }
     }

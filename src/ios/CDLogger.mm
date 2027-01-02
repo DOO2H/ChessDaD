@@ -35,10 +35,59 @@ static NSString *CDReadSmall(NSString *path);
 #include <roothide.h>
 #endif
 
-static char gLastBreadcrumb[256] = "none";
+#include <pthread.h>
+#include <atomic>
+
+static char gBreadcrumbBuf[2][256] = { "none", "none" };
+static std::atomic<int> gBreadcrumbIdx{0};
+static pthread_mutex_t gBreadcrumbWriteMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gLogMutex = PTHREAD_MUTEX_INITIALIZER;
 static char gCrashLogPath[PATH_MAX] = "/tmp/chessdad-dylib.log";
 static NSUncaughtExceptionHandler *gPrevExceptionHandler = NULL;
 static BOOL gCrashHandlersInstalled = NO;
+
+static const char *CDGetLastBreadcrumbSafe(void) {
+    int idx = gBreadcrumbIdx.load(std::memory_order_acquire) & 1;
+    return gBreadcrumbBuf[idx];
+}
+
+static void CDSetLastBreadcrumbSafe(const char *s) {
+    if (!s || !*s) s = "unknown";
+    // Only writers acquire gBreadcrumbWriteMutex; CDSignalCrashHandler calls
+    // lock-free CDGetLastBreadcrumbSafe(), which reads the last published slot.
+    pthread_mutex_lock(&gBreadcrumbWriteMutex);
+    int next = (gBreadcrumbIdx.load(std::memory_order_relaxed) + 1) & 1;
+    size_t i = 0;
+    while (i < sizeof(gBreadcrumbBuf[0]) - 1 && s[i] != '\0') {
+        gBreadcrumbBuf[next][i] = s[i];
+        ++i;
+    }
+    gBreadcrumbBuf[next][i] = '\0';
+    gBreadcrumbIdx.store(next, std::memory_order_release);
+    pthread_mutex_unlock(&gBreadcrumbWriteMutex);
+}
+
+static void CDAppendStrToBuf(char *buf, size_t cap, size_t *pos, const char *s) {
+    if (!buf || !pos || !s) return;
+    while (*s && *pos + 1 < cap) buf[(*pos)++] = *s++;
+}
+
+static void CDAppendIntToBuf(char *buf, size_t cap, size_t *pos, int v) {
+    char rev[20];
+    int r = 0;
+    unsigned int u = 0;
+    if (v < 0) {
+        if (*pos + 1 < cap) buf[(*pos)++] = '-';
+        u = (unsigned int)(-(long long)v);
+    } else {
+        u = (unsigned int)v;
+    }
+    do {
+        rev[r++] = (char)('0' + (u % 10));
+        u /= 10;
+    } while (u > 0 && r < 20);
+    while (r > 0 && *pos + 1 < cap) buf[(*pos)++] = rev[--r];
+}
 
 static void CDWriteAllAsyncSafe(int fd, const char *s) {
     if (fd < 0 || !s) return;
@@ -52,24 +101,6 @@ static void CDWriteAllAsyncSafe(int fd, const char *s) {
     }
 }
 
-static void CDWriteIntAsyncSafe(int fd, int v) {
-    char buf[24];
-    int i = 0;
-    if (v < 0) {
-        buf[i++] = '-';
-        v = -v;
-    }
-    char rev[20];
-    int r = 0;
-    do {
-        rev[r++] = (char)('0' + (v % 10));
-        v /= 10;
-    } while (v > 0 && r < 20);
-    while (r > 0) buf[i++] = rev[--r];
-    buf[i] = '\0';
-    CDWriteAllAsyncSafe(fd, buf);
-}
-
 static volatile sig_atomic_t gCrashOnce = 0;
 static void CDSignalCrashHandler(int sig) {
     // raise() without resetting the disposition re-enters this handler and
@@ -79,11 +110,20 @@ static void CDSignalCrashHandler(int sig) {
     int fd = open(gCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd < 0) fd = open("/tmp/chessdad-dylib.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd >= 0) {
-        CDWriteAllAsyncSafe(fd, "[CRASH] signal=");
-        CDWriteIntAsyncSafe(fd, sig);
-        CDWriteAllAsyncSafe(fd, " last_breadcrumb=");
-        CDWriteAllAsyncSafe(fd, gLastBreadcrumb);
-        CDWriteAllAsyncSafe(fd, "\n");
+        char buf[384];
+        size_t pos = 0;
+        CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] signal=");
+        CDAppendIntToBuf(buf, sizeof(buf), &pos, sig);
+        CDAppendStrToBuf(buf, sizeof(buf), &pos, " last_breadcrumb=");
+        CDAppendStrToBuf(buf, sizeof(buf), &pos, CDGetLastBreadcrumbSafe());
+        if (pos + 1 < sizeof(buf)) buf[pos++] = '\n';
+        buf[pos] = '\0';
+        size_t off = 0;
+        while (off < pos) {
+            ssize_t n = write(fd, buf + off, pos - off);
+            if (n <= 0) break;
+            off += (size_t)n;
+        }
         close(fd);
     }
     signal(sig, SIG_DFL);
@@ -94,7 +134,7 @@ static void CDUncaughtExceptionHandler(NSException *exception) {
     @try {
         NSString *bt = [[exception callStackSymbols] componentsJoinedByString:@"\n"];
         NSString *msg = [NSString stringWithFormat:@"NSException %@: %@ | last_breadcrumb=%s\n%@",
-                         exception.name ?: @"?", exception.reason ?: @"", gLastBreadcrumb, bt ?: @""];
+                         exception.name ?: @"?", exception.reason ?: @"", CDGetLastBreadcrumbSafe(), bt ?: @""];
         int fd = open(gCrashLogPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
         if (fd < 0) fd = open("/tmp/chessdad-dylib.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
         if (fd >= 0) {
@@ -150,26 +190,42 @@ static NSString *CDProcessLabel(void) {
 }
 
 static BOOL CDAppendLineSync(NSString *path, NSString *line, BOOL doFsync) {
+    if (!path.length || !line) return NO;
+    pthread_mutex_lock(&gLogMutex);
+    BOOL result = NO;
     @try {
-        NSString *dir = [path stringByDeletingLastPathComponent];
-        NSFileManager *fm = [NSFileManager defaultManager];
-        BOOL isDir = NO;
-        if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) {
-            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+        const char *fsPath = path.fileSystemRepresentation;
+        int fd = open(fsPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd < 0 && errno == ENOENT) {
+            NSString *dir = [path stringByDeletingLastPathComponent];
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+            chmod(dir.fileSystemRepresentation, 0777);
+            fd = open(fsPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
         }
-        chmod(dir.fileSystemRepresentation, 0777);
+        if (fd < 0) {
+            pthread_mutex_unlock(&gLogMutex);
+            return NO;
+        }
         // Rotate if file exceeds 128 KB (keep latest 64 KB)
         struct stat st;
-        if (stat(path.fileSystemRepresentation, &st) == 0 && st.st_size > 131072) {
-            NSData *existing = [NSData dataWithContentsOfFile:path];
-            if (existing.length > 65536) {
-                NSData *tail = [existing subdataWithRange:NSMakeRange(existing.length - 65536, 65536)];
-                [tail writeToFile:path atomically:YES];
-                chmod(path.fileSystemRepresentation, 0666);
+        BOOL isNewFile = NO;
+        if (fstat(fd, &st) == 0) {
+            isNewFile = (st.st_size == 0);
+            if (st.st_size > 131072) {
+                close(fd);
+                NSData *existing = [NSData dataWithContentsOfFile:path];
+                if (existing.length > 65536) {
+                    NSData *tail = [existing subdataWithRange:NSMakeRange(existing.length - 65536, 65536)];
+                    [tail writeToFile:path atomically:YES];
+                    chmod(fsPath, 0666);
+                }
+                fd = open(fsPath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+                if (fd < 0) {
+                    pthread_mutex_unlock(&gLogMutex);
+                    return NO;
+                }
             }
         }
-        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0666);
-        if (fd < 0) return NO;
         NSData *bytes = [line dataUsingEncoding:NSUTF8StringEncoding];
         const char *p = (const char *)bytes.bytes;
         size_t left = bytes.length;
@@ -180,14 +236,16 @@ static BOOL CDAppendLineSync(NSString *path, NSString *line, BOOL doFsync) {
             p += n;
             left -= (size_t)n;
         }
-        fchmod(fd, 0666);
+        if (isNewFile) fchmod(fd, 0666);
         if (doFsync) (void)fsync(fd);
         close(fd);
-        return left == 0;
+        result = (left == 0);
     } @catch (NSException *e) {
         (void)e;
-        return NO;
+        result = NO;
     }
+    pthread_mutex_unlock(&gLogMutex);
+    return result;
 }
 
 static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
@@ -230,15 +288,17 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
 
 + (void)breadcrumbWithJailbreakRoot:(NSString *)jbRoot stage:(NSString *)stage {
     const char *s = (stage && stage.UTF8String) ? stage.UTF8String : "unknown";
-    strncpy(gLastBreadcrumb, s, sizeof(gLastBreadcrumb) - 1);
-    gLastBreadcrumb[sizeof(gLastBreadcrumb) - 1] = '\0';
+    CDSetLastBreadcrumbSafe(s);
     @try {
         NSString *line = [NSString stringWithFormat:@"[%@] [%@] [STEP] %@\n",
                           CDTimestampNow(), CDProcessLabel(), stage ?: @"unknown"];
         for (NSString *path in CDLogFilePaths(jbRoot)) {
-            if (CDAppendLineSync(path, line, YES)) {
+            // Skip fsync on routine step breadcrumbs to avoid stalling the main thread.
+            if (CDAppendLineSync(path, line, NO)) {
+                pthread_mutex_lock(&gLogMutex);
                 strncpy(gCrashLogPath, path.fileSystemRepresentation, sizeof(gCrashLogPath) - 1);
                 gCrashLogPath[sizeof(gCrashLogPath) - 1] = '\0';
+                pthread_mutex_unlock(&gLogMutex);
                 break;
             }
         }
@@ -252,7 +312,7 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
 }
 
 + (NSString *)lastBreadcrumb {
-    return [NSString stringWithUTF8String:gLastBreadcrumb] ?: @"none";
+    return [NSString stringWithUTF8String:CDGetLastBreadcrumbSafe()] ?: @"none";
 }
 
 + (void)installCrashHandlersWithJailbreakRoot:(NSString *)jbRoot {
@@ -261,8 +321,10 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
     // Select first writable log path for async-signal-safe crash output
     for (NSString *path in CDLogFilePaths(jbRoot)) {
         if (CDAppendLineSync(path, @"", NO)) {
+            pthread_mutex_lock(&gLogMutex);
             strncpy(gCrashLogPath, path.fileSystemRepresentation, sizeof(gCrashLogPath) - 1);
             gCrashLogPath[sizeof(gCrashLogPath) - 1] = '\0';
+            pthread_mutex_unlock(&gLogMutex);
             break;
         }
     }
@@ -443,12 +505,16 @@ static NSString *CDSafeModePath(NSString *jbRoot, NSString *bid) {
     return [CDGuardDir(jbRoot) stringByAppendingPathComponent:[NSString stringWithFormat:@"safemode-%@.txt", CDSanitizeBundle(bid)]];
 }
 static BOOL CDWriteSync(NSString *path, NSString *text) {
-    NSString *dir = [path stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
-    chmod(dir.fileSystemRepresentation, 0777);
-    NSData *d = [text dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
-    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    const char *fsPath = path.fileSystemRepresentation;
+    int fd = open(fsPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0 && errno == ENOENT) {
+        NSString *dir = [path stringByDeletingLastPathComponent];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+        chmod(dir.fileSystemRepresentation, 0777);
+        fd = open(fsPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    }
     if (fd < 0) return NO;
+    NSData *d = [text dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
     const char *p = (const char *)d.bytes;
     size_t left = d.length;
     while (left > 0) {

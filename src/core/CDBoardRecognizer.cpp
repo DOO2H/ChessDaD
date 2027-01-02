@@ -480,11 +480,12 @@ BoardRect BoardRecognizer::detectBoardRect(const RGBImage& img) {
     }
 
     // Local refinement around best candidate
+    int ox = bx, oy = by, osz = bsz;
     for (int dsz = -4; dsz <= 4; dsz += 2) {
         for (int dy = -4; dy <= 4; dy += 1) {
             for (int dx = -4; dx <= 4; dx += 1) {
-                float sc = scoreCandidate(bx + dx, by + dy, bsz + dsz);
-                if (sc > bestScore) { bestScore = sc; bx += dx; by += dy; bsz += dsz; }
+                float sc = scoreCandidate(ox + dx, oy + dy, osz + dsz);
+                if (sc > bestScore) { bestScore = sc; bx = ox + dx; by = oy + dy; bsz = osz + dsz; }
             }
         }
     }
@@ -666,7 +667,7 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
         calKey ^= (uint64_t)(cal.templates[1][0].rgb[0] * 1000000.f) << 21;
     }
     struct NetCache { uint64_t key = 0; PieceNet net; };
-    static NetCache cache;
+    thread_local NetCache cache;
     if (cache.key != calKey || !cache.net.ok) {
         cache.net = trainPieceNet(cal);
         cache.key = calKey;

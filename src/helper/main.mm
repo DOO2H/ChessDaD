@@ -104,9 +104,65 @@ int main(int argc,char **argv) {
  @autoreleasepool {
     if(argc==3 && strcmp(argv[1],"plist")==0) {
         // Print an app bundle's Info.plist (XML) for callers that cannot read it themselves.
-        NSString *app=[NSString stringWithUTF8String:argv[2]];
-        NSString *plist=[app hasSuffix:@".plist"] ? app : [app stringByAppendingPathComponent:@"Info.plist"];
-        NSDictionary *d=[NSDictionary dictionaryWithContentsOfFile:plist];
+        // Strictly restrict to Info.plist inside a .app bundle under allowed application directories.
+        NSString *arg=[NSString stringWithUTF8String:argv[2]];
+        if(!arg.length) return 1;
+        NSString *candidate=[arg hasSuffix:@"/Info.plist"] ? arg : [arg stringByAppendingPathComponent:@"Info.plist"];
+        char resolvedBuf[PATH_MAX]={0};
+        if(!realpath(candidate.fileSystemRepresentation, resolvedBuf)) return 1;
+        NSString *resolved=[NSString stringWithUTF8String:resolvedBuf];
+        if(![resolved hasSuffix:@".app/Info.plist"]) return 1;
+        auto normalizeVar=^NSString *(NSString *p) {
+            if([p hasPrefix:@"/private/var/"]) return [p substringFromIndex:8];
+            return p;
+        };
+        NSString *normResolved=normalizeVar(resolved);
+        NSMutableArray<NSString *> *allowedRoots=[NSMutableArray array];
+        auto addAllowedRoot=^(NSString *dir) {
+            if(!dir.length) return;
+            char rb[PATH_MAX]={0};
+            NSString *p=realpath(dir.fileSystemRepresentation, rb) ? [NSString stringWithUTF8String:rb] : dir;
+            p=normalizeVar(p);
+            if(![p hasSuffix:@"/"]) p=[p stringByAppendingString:@"/"];
+            if(![allowedRoots containsObject:p]) [allowedRoots addObject:p];
+        };
+#ifdef __APPLE__
+        for(NSString *dir in @[@"/var/containers/Bundle/Application",
+                               rootfs(@"/var/containers/Bundle/Application"),
+                               @"/Applications",
+                               rootfs(@"/Applications"),
+                               @"/System/Applications",
+                               rootfs(@"/System/Applications"),
+                               jbroot(@"/Applications"),
+                               rootfs(@"/var/containers/Bundle/trollstore"),
+                               @"/var/containers/Bundle/trollstore",
+                               rootfs(@"/var/mobile/Containers/Bundle/Application"),
+                               @"/var/mobile/Containers/Bundle/Application",
+                               rootfs(@"/var/jb/Applications"),
+                               @"/var/jb/Applications"]) {
+            addAllowedRoot(dir);
+        }
+#else
+        NSString *selfP=SelfPath();
+        NSString *jbRoot=selfP ? [[[selfP stringByDeletingLastPathComponent] stringByDeletingLastPathComponent]
+                                   stringByDeletingLastPathComponent] : @"";
+        const char *envRoot=getenv("CHESSDAD_APP_ROOT");
+        NSString *appRoot=(envRoot&&*envRoot)?[NSString stringWithUTF8String:envRoot]
+            :[[jbRoot stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"root"];
+        for(NSString *rel in @[@"var/containers/Bundle/Application",
+                               @"Applications",
+                               @"var/containers/Bundle/trollstore",
+                               @"var/mobile/Containers/Bundle/Application",
+                               @"var/jb/Applications"]) {
+            addAllowedRoot([appRoot stringByAppendingPathComponent:rel]);
+        }
+#endif
+        BOOL allowed=NO;
+        for(NSString *prefix in allowedRoots) {
+            if([normResolved hasPrefix:prefix]) { allowed=YES; break; }
+        }
+        if(!allowed) return 1;
+        NSDictionary *d=[NSDictionary dictionaryWithContentsOfFile:resolved];
         if(!d) return 1;
         NSData *data=[NSPropertyListSerialization dataWithPropertyList:d format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
         if(!data) return 1;
@@ -158,8 +214,8 @@ int main(int argc,char **argv) {
         NSString *bid=[NSString stringWithUTF8String:argv[2]];
         NSDictionary *app=[d currentApp];
         if(!app||![[app objectForKey:@"bundleID"] isEqualToString:bid]||
-           [CDAppDiscovery isBlockedBundleID:bid?:@"" executable:[app objectForKey:@"executable"]]) {
-            fprintf(stderr,"Refused: only the currently bound supported application can be stopped.\n");
+           [CDAppDiscovery isBlockedBundleID:bid?:@""]) {
+            fprintf(stderr,"Refused: only the currently bound application can be stopped.\n");
             return 1;
         }
         return StopApp(app);

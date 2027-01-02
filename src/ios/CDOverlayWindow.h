@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom;
 @optional
 - (void)overlayDidTapFloatingButton;
+- (void)overlayDidTapFloatingButton:(BOOL)openingMenu;
 @end
 
 @interface CDOverlayWindow : UIWindow
@@ -27,6 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
            explanation:(const chessdad::MoveExplanation &)explanation
                 config:(CDConfig *)config;
 
+- (void)showWaitingForTurn:(BOOL)whiteToMove config:(CDConfig *)config;
 - (void)showBlunderWarning:(const chessdad::BlunderWarning &)warning config:(CDConfig *)config;
 - (void)hideBlunderWarning;
 - (void)showStatusToast:(NSString *)message;

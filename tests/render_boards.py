@@ -7,7 +7,7 @@ Saves raw PPM (P6) images + manifest.txt for the C++ ChessDaD test_suite.
 import os, random
 from PIL import Image, ImageDraw
 
-OUT_DIR = "/workspace/ChessDaD/tests/rendered"
+OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rendered")
 os.makedirs(OUT_DIR, exist_ok=True)
 
 THEMES = {

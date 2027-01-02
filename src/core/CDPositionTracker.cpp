@@ -6,7 +6,78 @@
 namespace chessdad {
 namespace {
 bool sameRect(const BoardRect& a,const BoardRect& b) {
-    return a.x==b.x&&a.y==b.y&&a.size==b.size;
+    if (!a.valid() && !b.valid()) return true;
+    if (!a.valid() || !b.valid()) return false;
+    return std::abs(a.x - b.x) <= 4 && std::abs(a.y - b.y) <= 4 && std::abs(a.size - b.size) <= 4;
+}
+// Weber contrast: how far the piece interior is from the square's own corners.
+// A highlight shifts both by about the same amount, so the ratio barely moves.
+// A piece arriving or leaving changes it a lot, on a light or a dark theme.
+void squareSignature(const RGBImage& im,const BoardRect& r,
+                     std::array<uint8_t,64>& mean,std::array<uint8_t,64>& contrast) {
+    if(!im.valid() || im.channels < 3 || !r.valid()) {
+        mean.fill(0); contrast.fill(0); return;
+    }
+    float sq=r.size/8.f;
+    static constexpr float kIn[4][2]={{0.42f,0.42f},{0.58f,0.42f},{0.42f,0.58f},{0.58f,0.58f}};
+    static constexpr float kBg[4][2]={{0.22f,0.22f},{0.78f,0.22f},{0.22f,0.78f},{0.78f,0.78f}};
+    auto lumaAt=[&](int col,int row,float fx,float fy)->int {
+        int ix=std::clamp((int)(r.x+(col+fx)*sq),0,im.width-1);
+        int iy=std::clamp((int)(r.y+(row+fy)*sq),0,im.height-1);
+        size_t i=((size_t)iy*im.width+ix)*im.channels;
+        if(i+2>=im.data.size()) return 0;
+        return (im.data[i]+im.data[i+1]+im.data[i+2])/3;
+    };
+    for(int row=0;row<8;++row) for(int col=0;col<8;++col) {
+        int bg=0;
+        for(auto& p:kBg) bg+=lumaAt(col,row,p[0],p[1]);
+        bg/=4;
+        int inn[4];
+        for(int k=0;k<4;++k) inn[k]=lumaAt(col,row,kIn[k][0],kIn[k][1]);
+        int interior=(inn[0]+inn[1]+inn[2]+inn[3])/4;
+        int weber=std::abs(interior-bg)*64/(bg+12);
+        int o=row*8+col;
+        mean[o]=(uint8_t)interior;
+        contrast[o]=(uint8_t)std::min(weber,255);
+    }
+}
+int changedSquares(const std::array<uint8_t,64>& meanA,const std::array<uint8_t,64>& conA,
+                   const std::array<uint8_t,64>& meanB,const std::array<uint8_t,64>& conB) {
+    int n=0;
+    for(int i=0;i<64;++i) {
+        int dMean=std::abs((int)meanA[i]-(int)meanB[i]);
+        int dContrast=std::abs((int)conA[i]-(int)conB[i]);
+        if(dContrast>=24 || (dContrast>=12 && dMean>=30)) ++n;
+    }
+    return n;
+}
+int samePieces(const std::array<Piece,64>& a,const std::array<Piece,64>& b) {
+    int n=0;
+    for(int i=0;i<64;++i) if(a[i]==b[i]) ++n;
+    return n;
+}
+// A highlight flips one or two labels. If the confident squares still match the
+// previous position, restore those labels, or snap onto the one legal move.
+void repairReading(const ChessBoard& prev, RecognitionOutput& rec) {
+    if(!rec.ok || rec.avgConfidence<0.56f) return;
+    int same=samePieces(prev.squares, rec.squares);
+    if(same==64 || same<56) return;
+    auto d=prev.inferMovesFromObservedGrid(rec.squares, 60);
+    if(!d.moves.empty() && !d.ambiguous && d.matchedSquares>=61) {
+        ChessBoard b=prev;
+        for(const auto& m:d.moves) b=b.applyMove(m);
+        if(AdaptiveVision::plausible(b.squares)) rec.squares=b.squares;
+        return;
+    }
+    bool confidentDiff=false;
+    int conf=0;
+    for(int i=0;i<64;++i) {
+        bool low=rec.squareScores[i]<0.58f || rec.squareMargins[i]<0.02f;
+        if(low) continue;
+        ++conf;
+        if(rec.squares[i]!=prev.squares[i]) confidentDiff=true;
+    }
+    if(!confidentDiff && conf>=48) rec.squares=prev.squares;
 }
 uint8_t possibleCastling(const std::array<Piece,64>& s) {
     uint8_t c=CR_None;
@@ -16,7 +87,7 @@ uint8_t possibleCastling(const std::array<Piece,64>& s) {
     }
     if(s[60]==Piece::BK) {
         if(s[63]==Piece::BR)c|=CR_BK;
-        if(s[56]==Piece::BR)c|=CR_WQ;
+        if(s[56]==Piece::BR)c|=CR_BQ;
     }
     return c;
 }
@@ -35,45 +106,159 @@ Color turnFromVisualEvidence(const RGBImage& im,const BoardRect& rect,
     if(wc!=bc)return wc?Color::White:Color::Black;
     if(!cal.calibrated||!rect.valid())return Color::None;
 
-    std::vector<int> highlighted;
+    Col expectedBg[2]{};
+    std::array<float,SquarePatch::kPixels> vals{};
+    for(int sc=0;sc<2;++sc) {
+        const auto& bg=cal.templates[0][sc];
+        for(int c=0;c<3;++c) {
+            for(int i=0;i<SquarePatch::kPixels;++i)vals[i]=bg.rgb[i*3+c];
+            std::nth_element(vals.begin(),vals.begin()+vals.size()/2,vals.end());
+            expectedBg[sc][c]=vals[vals.size()/2];
+        }
+    }
+
+    int highlighted[4]{};
+    int hlCount=0;
+    auto get=[](const SquarePatch& q,int i)->Col{return {q.rgb[i*3],q.rgb[i*3+1],q.rgb[i*3+2]};};
+    std::array<float,SquarePatch::kPixels> obs0{}, obs1{}, obs2{};
     for(int sq=0;sq<64;++sq) {
+        int pi=(int)s[sq];
+        if(pi<0||pi>=13)continue;
         int f=squareFile(sq),r=squareRank(sq);
         int sc=(f+r)&1;
         auto p=BoardRecognizer::extractSquarePatch(im,rect,f,r,cal.whiteAtBottom);
-        const auto& bg=cal.templates[0][sc];
-        const auto& piece=cal.templates[(int)s[sq]][sc];
-        auto get=[](const SquarePatch& q,int i)->Col{return {q.rgb[i*3],q.rgb[i*3+1],q.rgb[i*3+2]};};
-        Col expected{};
-        for(int c=0;c<3;++c) {
-            std::array<float,SquarePatch::kPixels> vals{};
-            for(int i=0;i<SquarePatch::kPixels;++i)vals[i]=bg.rgb[i*3+c];
-            std::nth_element(vals.begin(),vals.begin()+vals.size()/2,vals.end());
-            expected[c]=vals[vals.size()/2];
-        }
-        std::array<std::vector<float>,3> observed;
+        const auto& piece=cal.templates[pi][sc];
+        const Col& expected=expectedBg[sc];
+        int n=0;
         for(int i=0;i<SquarePatch::kPixels;++i) {
             if(distance(get(piece,i),expected)>.045f)continue;
-            for(int c=0;c<3;++c)observed[c].push_back(p.rgb[i*3+c]);
+            obs0[n]=p.rgb[i*3];
+            obs1[n]=p.rgb[i*3+1];
+            obs2[n]=p.rgb[i*3+2];
+            ++n;
         }
-        if(observed[0].size()<20)continue;
-        Col actual{};
-        for(int c=0;c<3;++c) {
-            auto& v=observed[c];
-            std::nth_element(v.begin(),v.begin()+v.size()/2,v.end());
-            actual[c]=v[v.size()/2];
+        if(n<20)continue;
+        std::nth_element(obs0.begin(),obs0.begin()+n/2,obs0.begin()+n);
+        std::nth_element(obs1.begin(),obs1.begin()+n/2,obs1.begin()+n);
+        std::nth_element(obs2.begin(),obs2.begin()+n/2,obs2.begin()+n);
+        Col actual{obs0[n/2], obs1[n/2], obs2[n/2]};
+        if(distance(actual,expected)>.065f) {
+            if(hlCount<4)highlighted[hlCount]=sq;
+            ++hlCount;
+            if(hlCount>2)return Color::None;
         }
-        if(distance(actual,expected)>.065f)highlighted.push_back(sq);
     }
-    if(highlighted.size()!=2)return Color::None;
+    if(hlCount!=2)return Color::None;
     Piece a=s[highlighted[0]],c=s[highlighted[1]];
     if((a==Piece::Empty)==(c==Piece::Empty))return Color::None;
     return opposite(pieceColor(a==Piece::Empty?c:a));
+}
+
+// Who is to move in a game that has already started. Input is the 64 squares
+// only, never the rest of the screen. Labels come from positions the tracker
+// has already proved (a played move, the start, or a last-move highlight).
+struct ContinuationNet {
+    float w1[28*12]{};
+    float b1[12]{};
+    float w2[12]{};
+    float b2=0;
+    int seen=0;
+    bool inited=false;
+    void init() {
+        if(inited)return;
+        inited=true;
+        for(int i=0;i<28*12;++i)w1[i]=((i*17)%11-5)*0.02f;
+        for(int j=0;j<12;++j)w2[j]=0.05f;
+    }
+    static void feat(const std::array<Piece,64>& s,float* f) {
+        int c[13]={};
+        for(int i=0;i<64;++i) {
+            int p=(int)s[i];
+            if(p>=0&&p<13)c[p]++;
+        }
+        int n=0;
+        for(int p=1;p<=12;++p)f[n++]=c[p]/8.f;
+        int wr[6]={},br[6]={};
+        for(int i=0;i<64;++i) {
+            int r=i>>3;
+            if(s[i]==Piece::WP&&r>=1&&r<=6)wr[r-1]++;
+            if(s[i]==Piece::BP&&r>=1&&r<=6)br[r-1]++;
+        }
+        for(int i=0;i<6;++i)f[n++]=wr[i]/8.f;
+        for(int i=0;i<6;++i)f[n++]=br[i]/8.f;
+        int wDev=0,bDev=0;
+        for(int i=0;i<64;++i) {
+            Piece p=s[i];
+            if(p==Piece::Empty)continue;
+            int r=i>>3;
+            if(pieceColor(p)==Color::White&&pieceType(p)!=PieceType::Pawn&&pieceType(p)!=PieceType::King&&r>0)wDev++;
+            if(pieceColor(p)==Color::Black&&pieceType(p)!=PieceType::Pawn&&pieceType(p)!=PieceType::King&&r<7)bDev++;
+        }
+        f[n++]=wDev/8.f;
+        f[n++]=bDev/8.f;
+        f[n++]=(possibleCastling(s)&(CR_WK|CR_WQ))?1.f:0.f;
+        f[n++]=(possibleCastling(s)&(CR_BK|CR_BQ))?1.f:0.f;
+    }
+    float forward(const float* f) const {
+        float h[12];
+        for(int j=0;j<12;++j) {
+            float sum=b1[j];
+            for(int i=0;i<28;++i)sum+=w1[i*12+j]*f[i];
+            h[j]=sum>0.f?sum:0.f;
+        }
+        float z=b2;
+        for(int j=0;j<12;++j)z+=w2[j]*h[j];
+        if(z>8.f)return 1.f;
+        if(z<-8.f)return 0.f;
+        return 1.f/(1.f+std::exp(-z));
+    }
+    void learn(const std::array<Piece,64>& sq,float target) {
+        init();
+        float f[28];
+        feat(sq,f);
+        float h[12];
+        for(int j=0;j<12;++j) {
+            float sum=b1[j];
+            for(int i=0;i<28;++i)sum+=w1[i*12+j]*f[i];
+            h[j]=sum>0.f?sum:0.f;
+        }
+        float z=b2;
+        for(int j=0;j<12;++j)z+=w2[j]*h[j];
+        float p=z>8.f?1.f:z<-8.f?0.f:1.f/(1.f+std::exp(-z));
+        float g=2.f*(p-target)*p*(1.f-p);
+        const float lr=0.05f;
+        for(int j=0;j<12;++j)w2[j]=std::clamp(w2[j]-lr*g*h[j],-2.f,2.f);
+        b2=std::clamp(b2-lr*g,-2.f,2.f);
+        if((seen&3)==0) {
+            for(int j=0;j<12;++j) if(h[j]>0.f) {
+                float gj=g*w2[j];
+                b1[j]=std::clamp(b1[j]-lr*gj,-2.f,2.f);
+                for(int i=0;i<28;++i)w1[i*12+j]=std::clamp(w1[i*12+j]-lr*gj*f[i],-2.f,2.f);
+            }
+        }
+        ++seen;
+    }
+    float score(const std::array<Piece,64>& sq) {
+        init();
+        float f[28];
+        feat(sq,f);
+        return forward(f);
+    }
+};
+ContinuationNet gCont;
+
+void learnTurn(const std::array<Piece,64>& sq,Color side) {
+    if(side==Color::White)gCont.learn(sq,1.f);
+    else if(side==Color::Black)gCont.learn(sq,0.f);
 }
 }
 
 std::optional<ChessBoard> PositionTracker::resolve(const RGBImage& im,const std::array<Piece,64>& squares,
                                                    const TrackerInput& in,TrackerResult& out) {
-    if(squares==ChessBoard::startPosition().squares)return ChessBoard::startPosition();
+    if(squares==ChessBoard::startPosition().squares) {
+        learnTurn(squares, Color::White);
+        return ChessBoard::startPosition();
+    }
 
     if(tracked_) {
         if(board.squares==squares)return board;
@@ -83,11 +268,15 @@ std::optional<ChessBoard> PositionTracker::resolve(const RGBImage& im,const std:
             for(const auto& m:d.moves)next=next.applyMove(m);
             if(next.squares==squares) {
                 out.moves=d.moves;
+                learnTurn(squares, next.sideToMove);
                 return next;
             }
         }
         for(auto it=history_.rbegin();it!=history_.rend();++it)
-            if(it->squares==squares)return *it;
+            if(it->squares==squares) {
+                learnTurn(squares, it->sideToMove);
+                return *it;
+            }
 
         for(const auto& ml:in.moves) {
             auto a=ChessMoveList::advance(ml,board,squares);
@@ -99,18 +288,40 @@ std::optional<ChessBoard> PositionTracker::resolve(const RGBImage& im,const std:
         if(m.found)return m.board;
     }
     Color turn=turnFromVisualEvidence(im,out.rect,calibration,squares);
-    if(turn!=Color::None) {
+    auto make=[&](Color side)->std::optional<ChessBoard> {
+        if(side!=Color::White&&side!=Color::Black)return std::nullopt;
         ChessBoard b;
-        b.squares=squares;b.sideToMove=turn;b.castling=possibleCastling(squares);
+        b.squares=squares;b.sideToMove=side;b.castling=possibleCastling(squares);
         b.fullmove=1;
         for(const auto& ml:in.moves) {
             if(!ml.entries.empty()) {
                 const auto& e=ml.entries.back();
                 Color next=e.black?Color::White:Color::Black;
-                if(next==turn)b.fullmove=e.number+(e.black?1:0);
+                if(next==side)b.fullmove=e.number+(e.black?1:0);
             }
         }
-        if(ChessMoveList::validPosition(b))return b;
+        if(!ChessMoveList::validPosition(b))return std::nullopt;
+        return b;
+    };
+    if(turn!=Color::None) {
+        if(auto b=make(turn)) {
+            learnTurn(squares, turn);
+            return b;
+        }
+    }
+    // A game already in progress has no start position and often no highlight.
+    // Accept it immediately so the engine can hint from the current position.
+    auto white=make(Color::White);
+    auto black=make(Color::Black);
+    if(white&&!black)return white;
+    if(black&&!white)return black;
+    if(white&&black) {
+        float p=gCont.score(squares);
+        Color guess=calibration.whiteAtBottom?Color::White:Color::Black;
+        if(gCont.seen>=8 && std::fabs(p-0.5f)>=0.12f)
+            guess=p>=0.5f?Color::White:Color::Black;
+        out.source="resumed game";
+        return guess==Color::White?*white:*black;
     }
     return std::nullopt;
 }
@@ -120,6 +331,11 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
     out.previous=board;
     auto refuse=[&](const char* why) {
         displayed_=false;
+        if (++badReads_ >= 4) {
+            lastRect = BoardRect();
+            haveSig_ = false;
+            badReads_ = 0;
+        }
         out.accepted=false;
         out.reason=why;
         out.whiteAtBottom=calibration.whiteAtBottom;
@@ -135,7 +351,50 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
         return refuse("board not detected");
     }
     bool geometryChanged=!sameRect(rect,lastRect);
-    lastRect=rect;
+    if (!geometryChanged && lastRect.valid()) {
+        // Lock to stable rect to prevent 1-4px detection jitter from flickering arrows/overlay
+        rect = lastRect;
+        out.rect = lastRect;
+    } else {
+        lastRect = rect;
+    }
+    if(geometryChanged) haveSig_=false;
+
+    std::array<uint8_t,64> nowMean{}, nowContrast{};
+    squareSignature(im,rect,nowMean,nowContrast);
+    if(!force && tracked_ && displayed_ && haveSig_ && !geometryChanged) {
+        int moved=changedSquares(sigMean_,sigContrast_,nowMean,nowContrast);
+        int sinceFrame=haveFrame_ ? changedSquares(frameMean_,frameContrast_,nowMean,nowContrast) : 0;
+        frameMean_=nowMean;
+        frameContrast_=nowContrast;
+        haveFrame_=true;
+        // A highlight touches one square. A promotion changes one square too, so
+        // that case still has to be read. Only an unchanged board can skip recognition.
+        bool stable = moved==0;
+        bool animating = moved>=2 && sinceFrame>2;
+        if(animating) {
+            // Not a settled position. Keep the arrows and keep polling quickly.
+            out.accepted=false;
+            out.changed=false;
+            out.rect=rect;
+            out.reason="piece moving";
+            out.whiteAtBottom=calibration.whiteAtBottom;
+            return out;
+        }
+        if(stable) {
+            badReads_=0;
+            out.accepted=true;
+            out.changed=false;
+            out.rect=rect;
+            out.whiteAtBottom=calibration.whiteAtBottom;
+            out.source="no piece motion";
+            return out;
+        }
+    } else {
+        frameMean_=nowMean;
+        frameContrast_=nowContrast;
+        haveFrame_=true;
+    }
 
     bool oldOrientation=calibration.whiteAtBottom;
     RecognitionOutput rec;
@@ -153,7 +412,11 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
         }
     }
 
+    if(tracked_ && rec.ok) repairReading(board, rec);
     bool visual=AdaptiveVision::reliable(rec);
+    if(!visual && tracked_ && rec.ok && rec.avgConfidence>=0.60f && AdaptiveVision::plausible(rec.squares)
+       && samePieces(board.squares, rec.squares)>=62)
+        visual=true;
     bool start=false,white=calibration.whiteAtBottom;
     const auto initial=ChessBoard::startPosition().squares;
     if(visual) {
@@ -246,6 +509,7 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
             selected=resolve(im,*arraySquares,in,out);
             out.source="application board array";
         } else {
+            // Keep tracking transiently through highlights/drags; reset after repeated misses.
             return refuse("low-confidence board reading");
         }
     }
@@ -269,6 +533,9 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
     board=*selected;
     tracked_=true;
     displayed_=true;
+    badReads_=0;
+    squareSignature(im,rect,sigMean_,sigContrast_);
+    haveSig_=true;
     out.accepted=true;
     out.changed=changed;
     out.orientationChanged=oldOrientation!=calibration.whiteAtBottom;

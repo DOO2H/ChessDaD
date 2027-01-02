@@ -4,6 +4,8 @@
 #import "../src/ios/CDAppDiscovery.h"
 #include <roothide.h>
 #include <notify.h>
+#include <sys/stat.h>
+#include <cmath>
 
 static NSString *CDPrefsPath(void) {
     return jbroot(@"/var/mobile/Library/Preferences/com.doo2h.chessdad.plist");
@@ -52,17 +54,8 @@ static NSDictionary *CDReadNewestPrefs(void) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    if(self.discovering)return;
-    self.discovering=YES;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-        NSString *out=nil;
-        int rc=[CDTargetPicker runHelper:@[@"auto"] output:&out];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.discovering=NO;
-            if(rc)NSLog(@"[ChessDaD] Automatic discovery failed: %@",out);
-            [self reloadSpecifiers];
-        });
-    });
+    // Preserve the user's manual selection; never run `helper auto` automatically when opening Settings.
+    [self reloadSpecifiers];
 }
 
 - (void)openTargetPicker:(PSSpecifier *)specifier {
@@ -126,22 +119,42 @@ static NSDictionary *CDReadNewestPrefs(void) {
     NSString *key = [specifier propertyForKey:@"key"];
     if (!key) return;
 
+    if ([key isEqualToString:@"trainingElo"] && [value respondsToSelector:@selector(doubleValue)]) {
+        NSInteger elo = (NSInteger)llround([value doubleValue] / 50.0) * 50;
+        if (elo < 1320) elo = 1320;
+        if (elo > 3190) elo = 3190;
+        value = @(elo);
+    }
+
     NSMutableDictionary *prefs = [CDReadNewestPrefs() mutableCopy] ?: [NSMutableDictionary dictionary];
-    prefs[key] = value;
+    if (value) prefs[key] = value;
+    else [prefs removeObjectForKey:key];
     prefs[@"_modifiedAt"] = @([[NSDate date] timeIntervalSince1970]);
 
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs
                                                               format:NSPropertyListBinaryFormat_v1_0
                                                              options:0
                                                                error:nil];
+    BOOL wroteAny = NO;
     if (data) {
         for (NSString *path in @[CDPrefsPath(), CDUserDataPrefsPath(), CDSharedMirrorPath()]) {
             NSString *dir = [path stringByDeletingLastPathComponent];
             [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-            [data writeToFile:path atomically:YES];
+            if ([data writeToFile:path atomically:YES]) {
+                chmod(path.fileSystemRepresentation, 0644);
+                wroteAny = YES;
+            }
         }
     }
-    notify_post("com.doo2h.chessdad/prefsChanged");
+    if (wroteAny) {
+        notify_post("com.doo2h.chessdad/prefsChanged");
+    } else {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"ChessDaD"
+                                                                    message:@"تعذّر حفظ الإعدادات. تحقق من صلاحيات مجلد ChessDaD.\nCould not save settings. Check ChessDaD folder permissions."
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+    }
 }
 
 - (void)triggerRecalibrate:(PSSpecifier *)specifier {

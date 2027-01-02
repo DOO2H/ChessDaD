@@ -32,6 +32,13 @@ typedef NS_ENUM(NSInteger, CDThemeStyle) {
     CDThemeStyleRoyal    = 2
 };
 
+typedef NS_ENUM(NSInteger, CDHintSide) {
+    CDHintSideBoth      = 0,
+    CDHintSideMySide    = 1,
+    CDHintSideWhiteOnly = 2,
+    CDHintSideBlackOnly = 3
+};
+
 @interface CDConfig : NSObject
 
 @property (nonatomic, assign) BOOL enabled;
@@ -50,6 +57,7 @@ typedef NS_ENUM(NSInteger, CDThemeStyle) {
 @property (nonatomic, assign) CDBlunderSensitivity blunderSensitivity;
 @property (nonatomic, assign) CDArrowStyle arrowStyle;
 @property (nonatomic, assign) CDThemeStyle theme;
+@property (nonatomic, assign) CDHintSide hintSide;
 @property (nonatomic, assign) NSInteger panelPosition; // 0 = Top, 1 = Bottom
 @property (nonatomic, assign) BOOL whiteAtBottom;
 @property (nonatomic, assign) BOOL diagnosticsEnabled;

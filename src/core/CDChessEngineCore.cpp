@@ -186,6 +186,7 @@ bool ChessBoard::isPinned(int sq, Color c) const {
 }
 
 ChessBoard ChessBoard::applyMove(const Move& m) const {
+    if (!m.isValid()) return *this;
     ChessBoard next = *this;
     Piece moving = next.squares[m.from];
     Piece captured = next.squares[m.to];
@@ -395,7 +396,8 @@ std::string ChessBoard::moveToSAN(const Move& m) const {
     } else {
         if (pt != PieceType::Pawn) {
             static constexpr char kP[] = " PNBRQK";
-            san.push_back(kP[static_cast<uint8_t>(pt)]);
+            uint8_t ptIdx = static_cast<uint8_t>(pt);
+            if (ptIdx >= 1 && ptIdx <= 6) san.push_back(kP[ptIdx]);
             auto legal = generateLegalMoves();
             bool sameFile = false, sameRank = false, ambig = false;
             for (const auto& o : legal) {
@@ -417,8 +419,11 @@ std::string ChessBoard::moveToSAN(const Move& m) const {
         san += squareToStr(m.to);
         if (m.promotion != PieceType::None) {
             static constexpr char kP[] = " PNBRQK";
-            san.push_back('=');
-            san.push_back(kP[static_cast<uint8_t>(m.promotion)]);
+            uint8_t prIdx = static_cast<uint8_t>(m.promotion);
+            if (prIdx >= 1 && prIdx <= 6) {
+                san.push_back('=');
+                san.push_back(kP[prIdx]);
+            }
         }
     }
 
@@ -487,11 +492,17 @@ ChessBoard::DiffMatch ChessBoard::inferMovesFromObservedGrid(const std::array<Pi
     // Try 2-ply (e.g., player moved + fast AI replied between snapshots)
     int best2Score = -1;
     std::vector<Move> best2Moves;
+    // 2-ply is only for a move plus a fast reply between snapshots.
+    // An unbounded nested legal-move search stalls the vision thread, so the
+    // arrows stop updating until it finishes.
+    int outer = 0;
     for (const auto& m1 : legal1) {
+        if (++outer > 8) break;
         ChessBoard b1 = applyMove(m1);
-        // Pruning: at least one changed square of m1 must be reflected or overwritten
         auto legal2 = b1.generateLegalMoves();
+        int inner = 0;
         for (const auto& m2 : legal2) {
+            if (++inner > 24) break;
             ChessBoard b2 = b1.applyMove(m2);
             int sc = countMatches(b2.squares, observed);
             if (sc > best2Score) {

@@ -16,15 +16,89 @@ RGB px(const RGBImage& im, float x, float y) {
     size_t i = ((size_t)iy * im.width + ix) * im.channels;
     return {im.data[i]/255.f, im.data[i+1]/255.f, im.data[i+2]/255.f};
 }
+// A 2x2 average. Square edges are antialiased, so one pixel often lands on the blend and the intersection scores zero.
+RGB px2(const RGBImage& im, float x, float y) {
+    RGB a=px(im,x,y), b=px(im,x+1.f,y), c=px(im,x,y+1.f), d=px(im,x+1.f,y+1.f);
+    return {(a[0]+b[0]+c[0]+d[0])*0.25f,(a[1]+b[1]+c[1]+d[1])*0.25f,(a[2]+b[2]+c[2]+d[2])*0.25f};
+}
 float dist(const RGB& a, const RGB& b) {
     return (std::fabs(a[0]-b[0]) + std::fabs(a[1]-b[1]) + std::fabs(a[2]-b[2])) / 3.f;
 }
+// Lightness and hue apart. A yellow highlight shifts both, but two squares of the
+// same theme stay closer than a square and a piece.
+float toneDist(const RGB& a, const RGB& b) {
+    float la=0.299f*a[0]+0.587f*a[1]+0.114f*a[2];
+    float lb=0.299f*b[0]+0.587f*b[1]+0.114f*b[2];
+    float ch=0.f;
+    for(int c=0;c<3;++c) ch+=std::fabs((a[c]-la)-(b[c]-lb));
+    return 0.55f*std::fabs(la-lb)+0.45f*(ch/3.f);
+}
 float checker(const RGBImage& im, float x, float y, float d) {
-    if (x-d < 0 || y-d < 0 || x+d >= im.width || y+d >= im.height) return 0;
-    RGB a=px(im,x-d,y-d), b=px(im,x+d,y-d), c=px(im,x-d,y+d), e=px(im,x+d,y+d);
+    if (x-d < 1 || y-d < 1 || x+d+1 >= im.width || y+d+1 >= im.height) return 0;
+    RGB a=px2(im,x-d,y-d), b=px2(im,x+d,y-d), c=px2(im,x-d,y+d), e=px2(im,x+d,y+d);
     float adj=(dist(a,b)+dist(c,e)+dist(a,c)+dist(b,e))*0.5f;
     float diag=dist(a,e)+dist(b,c);
     return std::max(0.f, adj-0.75f*diag);
+}
+// 1 when the rectangle sits inside a larger checker: the colour continues past the edge.
+// Coordinate glyphs are thin, so the sample is half a square outside the playing area.
+float outsideContinuation(const RGBImage& im, const BoardRect& r) {
+    float s=r.size/8.f;
+    int match=0, n=0;
+    auto one=[&](float x,float y,float ix,float iy) {
+        if(x<1||y<1||x+1>=im.width||y+1>=im.height) return;
+        if(ix<1||iy<1||ix+1>=im.width||iy+1>=im.height) return;
+        ++n;
+        if(dist(px2(im,x,y), px2(im,ix,iy))<0.08f) ++match;
+    };
+    float outd=s*0.55f;
+    for(int k=0;k<8;++k) {
+        float t=(k+0.5f)*s;
+        one(r.x-outd, r.y+t, r.x+s*0.28f, r.y+t);
+        one(r.x+r.size+outd, r.y+t, r.x+r.size-s*0.28f, r.y+t);
+        one(r.x+t, r.y-outd, r.x+t, r.y+s*0.28f);
+        one(r.x+t, r.y+r.size+outd, r.x+t, r.y+r.size-s*0.28f);
+    }
+    return n ? (float)match/n : 0.f;
+}
+// Fraction of squares whose corner matches its own colour and not the other one.
+// Two stable colours reject menus that happen to have a few strong edges.
+float twoColorFit(const RGBImage& im, const BoardRect& r) {
+    if(!im.valid()||im.channels<3||!r.valid()||r.size<64||r.x<0||r.y<0||r.x+r.size>im.width||r.y+r.size>im.height) return 0;
+    float s=r.size/8.f;
+    std::array<RGB, 36> even{}, odd{};
+    int nEven=0, nOdd=0;
+    auto at=[&](float fx,float fy)->RGB { return px2(im, r.x+fx*s, r.y+fy*s); };
+    for(int j=1;j<=6;++j) for(int i=1;i<=6;++i) {
+        RGB c=at(i+0.20f, j+0.20f);
+        if((i+j)&1) odd[nOdd++]=c; else even[nEven++]=c;
+    }
+    auto med=[&](const std::array<RGB, 36>& v, int n)->RGB {
+        RGB o{0,0,0};
+        if(n<=0) return o;
+        std::array<float, 36> ch{};
+        for(int c=0;c<3;++c) {
+            for(int k=0;k<n;++k) ch[k]=v[k][c];
+            std::nth_element(ch.begin(), ch.begin()+n/2, ch.begin()+n);
+            o[c]=ch[n/2];
+        }
+        return o;
+    };
+    RGB eM=med(even, nEven), oM=med(odd, nOdd);
+    if(toneDist(eM,oM)<0.036f) return 0;
+    int hit=0;
+    for(int j=0;j<8;++j) for(int i=0;i<8;++i) {
+        RGB expect=((i+j)&1)?oM:eM;
+        RGB other=((i+j)&1)?eM:oM;
+        // Sample 3 corners so coordinate labels (bottom-left/top-left) or legal-move dots don't corrupt colour fit.
+        RGB a=at(i+0.20f, j+0.20f);
+        RGB b=at(i+0.80f, j+0.20f);
+        RGB c=at(i+0.80f, j+0.80f);
+        float good=std::min({toneDist(a,expect), toneDist(b,expect), toneDist(c,expect)});
+        float bad=std::min({toneDist(a,other), toneDist(b,other), toneDist(c,other)});
+        if(good+0.015f<bad) ++hit;
+    }
+    return hit/64.f;
 }
 RGB background(const SquarePatch& p) {
     RGB out{};
@@ -67,17 +141,13 @@ VisualSquare visual(const RGBImage& im,const BoardRect& r,int col,int row) {
 }
 
 float AdaptiveVision::boardScore(const RGBImage& im,const BoardRect& r) {
-    if(!im.valid()||!r.valid()||r.x<0||r.y<0||r.x+r.size>im.width||r.y+r.size>im.height) return 0;
+    if(!im.valid()||im.channels<3||!r.valid()||r.x<0||r.y<0||r.x+r.size>im.width||r.y+r.size>im.height) return 0;
     float s=r.size/8.f;
     float d=std::max(1.5f,s*0.16f);
     int cross=0;
     for(int j=1;j<8;++j) for(int i=1;i<8;++i)
         if(checker(im,r.x+i*s,r.y+j*s,d)>0.055f) ++cross;
 
-    // Check exterior continuation near the middle of each edge.
-    std::array<RGB,64> corners{};
-    for(int j=0;j<8;++j) for(int i=0;i<8;++i)
-        corners[j*8+i]=px(im,r.x+(i+0.12f)*s,r.y+(j+0.12f)*s);
     int outerMatches=0, outerSamples=0;
     auto outside=[&](float x,float y,const RGB& inside) {
         if(x<0||y<0||x>=im.width||y>=im.height) return;
@@ -98,17 +168,178 @@ float AdaptiveVision::boardScore(const RGBImage& im,const BoardRect& r) {
     return std::max(0.f,base-0.18f*exterior);
 }
 
+namespace {
+// A 16x16 reading of one rectangle, then a 2-layer convolution.
+// Every sample is inside that rectangle. The paywall and the rest of the screen are never read.
+struct BoardNet {
+    float k1[4][9]{};
+    float b1[4]{};
+    float k2[4][4][9]{};
+    float b2[4]{};
+    float w3[36*8]{};
+    float b3[8]{};
+    float w4[8]{};
+    float b4=0;
+    int seen=0;
+    bool inited=false;
+
+    void init() {
+        if(inited) return;
+        inited=true;
+        const float h[9]={-0.25f,-0.25f,-0.25f, 0,0,0, 0.25f,0.25f,0.25f};
+        const float v[9]={-0.25f,0,0.25f, -0.25f,0,0.25f, -0.25f,0,0.25f};
+        const float c[9]={0,-0.2f,0, -0.2f,0.8f,-0.2f, 0,-0.2f,0};
+        for(int i=0;i<9;++i){ k1[0][i]=h[i]; k1[1][i]=v[i]; k1[2][i]=c[i]; }
+        for(int i=0;i<9;++i) k1[3][i]=((i*17)%7-3)*0.02f;
+        for(int o=0;o<4;++o) for(int n=0;n<4;++n) for(int i=0;i<9;++i)
+            k2[o][n][i]=((o*13+n*5+i*3)%9-4)*0.01f;
+        for(int i=0;i<36*8;++i) w3[i]=((i*19)%11-5)*0.01f;
+        for(int i=0;i<8;++i) w4[i]=0.05f;
+    }
+
+    static void grid(const RGBImage& im,const BoardRect& r,float* out) {
+        float s=r.size/16.f;
+        for(int y=0;y<16;++y) for(int x=0;x<16;++x) {
+            RGB p=px2(im, r.x+(x+0.5f)*s, r.y+(y+0.5f)*s);
+            out[y*16+x]=0.299f*p[0]+0.587f*p[1]+0.114f*p[2];
+        }
+    }
+
+    float forward(const float* in) const {
+        float h1[7*7*4];
+        for(int oy=0;oy<7;++oy) for(int ox=0;ox<7;++ox) {
+            int x0=ox*2, y0=oy*2;
+            for(int f=0;f<4;++f) {
+                float s=b1[f];
+                for(int ky=0;ky<3;++ky) for(int kx=0;kx<3;++kx)
+                    s+=in[(y0+ky)*16+(x0+kx)]*k1[f][ky*3+kx];
+                h1[(oy*7+ox)*4+f]=s>0.f?s:0.f;
+            }
+        }
+        float h2[36];
+        for(int oy=0;oy<3;++oy) for(int ox=0;ox<3;++ox) {
+            int x0=ox*2, y0=oy*2;
+            for(int f=0;f<4;++f) {
+                float s=b2[f];
+                for(int n=0;n<4;++n) for(int ky=0;ky<3;++ky) for(int kx=0;kx<3;++kx)
+                    s+=h1[((y0+ky)*7+(x0+kx))*4+n]*k2[f][n][ky*3+kx];
+                h2[(oy*3+ox)*4+f]=s>0.f?s:0.f;
+            }
+        }
+        float h3[8];
+        for(int j=0;j<8;++j) {
+            float s=b3[j];
+            for(int i=0;i<36;++i) s+=w3[i*8+j]*h2[i];
+            h3[j]=s>0.f?s:0.f;
+        }
+        float z=b4;
+        for(int j=0;j<8;++j) z+=w4[j]*h3[j];
+        if(z>8.f) return 1.f;
+        if(z<-8.f) return 0.f;
+        return 1.f/(1.f+std::exp(-z));
+    }
+
+    float score(const RGBImage& im,const BoardRect& r) {
+        init();
+        float g[256];
+        grid(im,r,g);
+        return forward(g);
+    }
+
+    void learn(const RGBImage& im,const BoardRect& r,float target) {
+        init();
+        float in[256];
+        grid(im,r,in);
+        float h1[7*7*4];
+        for(int oy=0;oy<7;++oy) for(int ox=0;ox<7;++ox) {
+            int x0=ox*2, y0=oy*2;
+            for(int f=0;f<4;++f) {
+                float s=b1[f];
+                for(int ky=0;ky<3;++ky) for(int kx=0;kx<3;++kx)
+                    s+=in[(y0+ky)*16+(x0+kx)]*k1[f][ky*3+kx];
+                h1[(oy*7+ox)*4+f]=s>0.f?s:0.f;
+            }
+        }
+        float h2[36];
+        for(int oy=0;oy<3;++oy) for(int ox=0;ox<3;++ox) {
+            int x0=ox*2, y0=oy*2;
+            for(int f=0;f<4;++f) {
+                float s=b2[f];
+                for(int n=0;n<4;++n) for(int ky=0;ky<3;++ky) for(int kx=0;kx<3;++kx)
+                    s+=h1[((y0+ky)*7+(x0+kx))*4+n]*k2[f][n][ky*3+kx];
+                h2[(oy*3+ox)*4+f]=s>0.f?s:0.f;
+            }
+        }
+        float h3[8];
+        for(int j=0;j<8;++j) {
+            float s=b3[j];
+            for(int i=0;i<36;++i) s+=w3[i*8+j]*h2[i];
+            h3[j]=s>0.f?s:0.f;
+        }
+        float z=b4;
+        for(int j=0;j<8;++j) z+=w4[j]*h3[j];
+        float p=z>8.f?1.f:z<-8.f?0.f:1.f/(1.f+std::exp(-z));
+        float g=2.f*(p-target)*std::max(0.02f, p*(1.f-p));
+        const float lr=0.05f;
+        for(int j=0;j<8;++j) w4[j]=std::clamp(w4[j]-lr*g*h3[j], -1.5f, 1.5f);
+        b4=std::clamp(b4-lr*g, -1.5f, 1.5f);
+        if((seen&7)==0) {
+            for(int j=0;j<8;++j) if(h3[j]>0.f) {
+                float gj=g*w4[j];
+                b3[j]=std::clamp(b3[j]-lr*gj, -1.5f, 1.5f);
+                for(int i=0;i<36;++i) w3[i*8+j]=std::clamp(w3[i*8+j]-lr*gj*h2[i], -1.5f, 1.5f);
+            }
+        }
+        if(target>0.5f) ++seen;
+    }
+};
+BoardNet gBoardNet;
+}
+
 BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
     BoardRect result;
-    if(!im.valid()||im.width<64||im.height<64) return result;
+    if(!im.valid()||im.width<64||im.height<64||im.channels<3) return result;
+    if(im.data.size() < (size_t)im.width*(size_t)im.height*(size_t)im.channels) return result;
     int W=im.width,H=im.height;
+    // The board does not move between frames. One score of the previous rectangle
+    // replaces the full multi-scale search for as long as that rectangle is still a board.
+    if(hint.valid() && hint.x>=0 && hint.y>=0 && hint.x+hint.size<=W && hint.y+hint.size<=H) {
+        // Locked board: use hysteresis strictly lower than full-search entry (q>=0.50, col>=0.70)
+        // so a board just accepted by full search cannot immediately fail on the very next frame.
+        float q=boardScore(im, hint);
+        float col=twoColorFit(im, hint);
+        float cont=outsideContinuation(im, hint);
+        bool strongGeo = q>=0.58f && cont<0.45f && col>=0.72f;
+        bool holdGeo   = q>=0.46f && cont<0.50f && col>=0.64f;
+        float p=gBoardNet.score(im, hint);
+        if(strongGeo || (holdGeo && (gBoardNet.seen<8 || p>=0.30f))) {
+            if(strongGeo && (gBoardNet.seen<24 || p<0.85f)) gBoardNet.learn(im, hint, 1.f);
+            return hint;
+        }
+        if(q<0.30f && col<0.40f) gBoardNet.learn(im, hint, 0.f);
+        // Fall through to full multi-scale search so a moved/resized board re-locks on the same frame.
+    }
     float scale=std::max(1.f,std::min(W,H)/160.f);
     int w=std::max(1,(int)std::floor(W/scale)),h=std::max(1,(int)std::floor(H/scale));
     RGBImage small; small.width=w;small.height=h;small.channels=3;small.data.resize((size_t)w*h*3);
+    // Box filter. Nearest-neighbour sampling aliases the checker into a flat colour.
     for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
-        int sx=std::min(W-1,(int)((x+0.5f)*scale)),sy=std::min(H-1,(int)((y+0.5f)*scale));
-        size_t a=((size_t)sy*W+sx)*im.channels,b=((size_t)y*w+x)*3;
-        for(int c=0;c<3;++c) small.data[b+c]=im.data[a+c];
+        int x0=std::clamp((int)std::floor(x*scale), 0, W-1);
+        int y0=std::clamp((int)std::floor(y*scale), 0, H-1);
+        int x1=std::clamp((int)std::floor((x+1)*scale), x0+1, W);
+        int y1=std::clamp((int)std::floor((y+1)*scale), y0+1, H);
+        float acc[3]={0,0,0};
+        int n=0;
+        for(int sy=y0; sy<y1; ++sy) for(int sx=x0; sx<x1; ++sx) {
+            size_t a=((size_t)sy*W+sx)*im.channels;
+            acc[0]+=im.data[a]; acc[1]+=im.data[a+1]; acc[2]+=im.data[a+2];
+            ++n;
+        }
+        size_t b=((size_t)y*w+x)*3;
+        float inv=n?1.f/n:0.f;
+        small.data[b]=(uint8_t)std::clamp(acc[0]*inv, 0.f, 255.f);
+        small.data[b+1]=(uint8_t)std::clamp(acc[1]*inv, 0.f, 255.f);
+        small.data[b+2]=(uint8_t)std::clamp(acc[2]*inv, 0.f, 255.f);
     }
 
     std::vector<float> corner((size_t)w*h,0);
@@ -147,7 +378,7 @@ BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
     };
 
     int minDim=std::min(w,h);
-    for(int s=std::max(32,(int)(minDim*0.45f));s<=minDim;s+=2) {
+    for(int s=std::max(32,(int)(minDim*0.45f));s<=minDim;s+=4) {
         std::vector<std::pair<float,int>> xs,ys;
         for(int x=0;x<=w-s;++x) {
             float v=0;
@@ -197,8 +428,8 @@ BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
             for(int j=0;j<8;++j) {
                 float t=(j+0.16f)*s;
                 float weight=(k==0||k==8)?0.65f:1.f;
-                if(x>0&&x<W) sum+=weight*std::min(.5f,dist(px(im,x-1,r.y+t),px(im,x,r.y+t)));
-                if(y>0&&y<H) sum+=weight*std::min(.5f,dist(px(im,r.x+t,y-1),px(im,r.x+t,y)));
+                if(x>1&&x+1<W) sum+=weight*std::min(.5f,dist(px(im,x-2,r.y+t),px(im,x+1,r.y+t)));
+                if(y>1&&y+1<H) sum+=weight*std::min(.5f,dist(px(im,r.x+t,y-2),px(im,r.x+t,y+1)));
             }
             if(k==0||k==8) {
                 // A board flush with the screen is a plausible outer boundary.
@@ -257,32 +488,72 @@ BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
             if(!changed)break;
         }
         float q=boardScore(im,r);
-        float combined=q+0.12f*(float)r.size/std::min(W,H)+0.25f*std::max(0.f,cur);
-        if(q>=0.62f && combined>bestFinal){bestFinal=combined;result=r;}
+        float col=twoColorFit(im,r);
+        // The edge climb can sit on the coordinate frame. Nudge onto the two square colours.
+        if(col>=0.55f) {
+            for(int iter=0; iter<2; ++iter) {
+                BoardRect bestR=r; float bestC=col;
+                for(int axis=0; axis<3; ++axis) {
+                    for(int d=-8; d<=8; d+=2) {
+                        if(!d) continue;
+                        BoardRect qn=r;
+                        if(axis==0) qn.x+=d; else if(axis==1) qn.y+=d; else qn.size+=d;
+                        if(qn.size<64||qn.x<0||qn.y<0||qn.x+qn.size>W||qn.y+qn.size>H) continue;
+                        float v=twoColorFit(im,qn);
+                        if(v>bestC+0.012f) { bestC=v; bestR=qn; }
+                    }
+                }
+                if(bestR.x==r.x&&bestR.y==r.y&&bestR.size==r.size) break;
+                r=bestR; col=bestC;
+            }
+            q=boardScore(im,r);
+        }
+        float combined=0.60f*col+0.40f*q+0.10f*(float)r.size/std::min(W,H)+0.12f*std::max(0.f,cur);
+        if(col>=0.70f && q>=0.50f && combined>bestFinal){bestFinal=combined;result=r;}
         if(++processed>=5) break;
     }
     if(hint.valid()) {
+        float col=twoColorFit(im,hint);
         float q=boardScore(im,hint);
-        float combined=q+0.12f*(float)hint.size/std::min(W,H)+0.25f*std::max(0.f,full(hint));
-        if(q>=0.62f && combined>bestFinal) result=hint;
+        float combined=0.60f*col+0.40f*q+0.10f*(float)hint.size/std::min(W,H)+0.12f*std::max(0.f,full(hint));
+        if(col>=0.70f && q>=0.50f && combined>bestFinal) result=hint;
     }
     return result;
 }
 
 bool AdaptiveVision::plausible(const std::array<Piece,64>& b) {
-    int wk=0,bk=0,wp=0,bp=0;
+    int wk=0,bk=0,wp=0,bp=0,wt=0,bt=0;
+    int wq=0,wr=0,wb=0,wn=0,bq=0,br=0,bb=0,bn=0;
     for(int i=0;i<64;++i) {
-        if(b[i]==Piece::WK)++wk;
-        if(b[i]==Piece::BK)++bk;
-        if(b[i]==Piece::WP)++wp;
-        if(b[i]==Piece::BP)++bp;
-        if((i<8||i>=56)&&(pieceType(b[i])==PieceType::Pawn)) return false;
+        Piece p=b[i];
+        if(p==Piece::Empty) continue;
+        if(pieceColor(p)==Color::White) ++wt; else ++bt;
+        switch(p) {
+            case Piece::WK: ++wk; break;
+            case Piece::BK: ++bk; break;
+            case Piece::WP: ++wp; if(i<8||i>=56) return false; break;
+            case Piece::BP: ++bp; if(i<8||i>=56) return false; break;
+            case Piece::WQ: ++wq; break;
+            case Piece::WR: ++wr; break;
+            case Piece::WB: ++wb; break;
+            case Piece::WN: ++wn; break;
+            case Piece::BQ: ++bq; break;
+            case Piece::BR: ++br; break;
+            case Piece::BB: ++bb; break;
+            case Piece::BN: ++bn; break;
+            default: break;
+        }
     }
-    return wk==1&&bk==1&&wp<=8&&bp<=8;
+    if(wk!=1||bk!=1||wp>8||bp>8||wt>16||bt>16) return false;
+    int wExtra=std::max(0,wq-1)+std::max(0,wr-2)+std::max(0,wb-2)+std::max(0,wn-2);
+    int bExtra=std::max(0,bq-1)+std::max(0,br-2)+std::max(0,bb-2)+std::max(0,bn-2);
+    return wExtra<=(8-wp) && bExtra<=(8-bp);
 }
 
 bool AdaptiveVision::reliable(const RecognitionOutput& o) {
-    return o.ok && o.lowConfidenceCount==0 && o.avgConfidence>=0.62f && plausible(o.squares);
+    if(!o.ok || !plausible(o.squares) || o.avgConfidence<0.64f) return false;
+    // A last-move highlight makes one or two squares uncertain. The position is still known.
+    return o.lowConfidenceCount<=3;
 }
 
 namespace {

@@ -1,6 +1,7 @@
 #import "CDConfig.h"
 #import "CDPaths.h"
 #include <notify.h>
+#include <sys/stat.h>
 
 static NSString *const kCDPrefsChangedNotification = @"com.doo2h.chessdad/prefsChanged";
 static NSString *const kCDLocalDefaultsKey = @"com.doo2h.chessdad.localPrefs";
@@ -45,6 +46,7 @@ static NSString *const kCDLocalDefaultsKey = @"com.doo2h.chessdad.localPrefs";
     self.blunderSensitivity   = CDBlunderSensitivityNormal;
     self.arrowStyle           = CDArrowStyleClassic;
     self.theme                = CDThemeStyleMidnight;
+    self.hintSide             = CDHintSideBoth;
     self.panelPosition        = 0;
     self.whiteAtBottom        = YES;
     self.diagnosticsEnabled   = NO;
@@ -119,59 +121,65 @@ static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
 }
 
 - (void)reload {
-    NSDictionary *d = [self loadDict];
-    if (!d.count) return;
-    if (d[@"enabled"])              self.enabled              = [d[@"enabled"] boolValue];
-    if (d[@"language"])             self.language             = [d[@"language"] integerValue];
-    if (d[@"preset"])               self.preset               = (CDEnginePreset)[d[@"preset"] integerValue];
-    if (d[@"trainingElo"])          self.trainingElo          = [d[@"trainingElo"] integerValue];
-    if (d[@"skillLevel"])           self.skillLevel           = [d[@"skillLevel"] integerValue];
-    if (d[@"threads"])              self.threads              = [d[@"threads"] integerValue];
-    if (d[@"hashMB"])               self.hashMB               = [d[@"hashMB"] integerValue];
-    if (d[@"moveTimeMs"])           self.moveTimeMs           = [d[@"moveTimeMs"] integerValue];
-    if (d[@"maxDepth"])             self.maxDepth             = [d[@"maxDepth"] integerValue];
-    if (d[@"multiPV"])              self.multiPV              = [d[@"multiPV"] integerValue];
-    if (d[@"showEvalBar"])          self.showEvalBar          = [d[@"showEvalBar"] boolValue];
-    if (d[@"showPVPreview"])        self.showPVPreview        = [d[@"showPVPreview"] boolValue];
-    if (d[@"showExplanationPanel"]) self.showExplanationPanel = [d[@"showExplanationPanel"] boolValue];
-    if (d[@"blunderSensitivity"])   self.blunderSensitivity   = (CDBlunderSensitivity)[d[@"blunderSensitivity"] integerValue];
-    if (d[@"arrowStyle"])           self.arrowStyle           = (CDArrowStyle)[d[@"arrowStyle"] integerValue];
-    if (d[@"theme"])                self.theme                = (CDThemeStyle)[d[@"theme"] integerValue];
-    if (d[@"panelPosition"])        self.panelPosition        = [d[@"panelPosition"] integerValue];
-    if (d[@"diagnosticsEnabled"])   self.diagnosticsEnabled   = [d[@"diagnosticsEnabled"] boolValue];
-    if (d[@"whiteAtBottom"])        self.whiteAtBottom        = [d[@"whiteAtBottom"] boolValue];
-    if (d[@"floatingButtonX"])      self.floatingButtonX      = [d[@"floatingButtonX"] doubleValue];
-    if (d[@"floatingButtonY"])      self.floatingButtonY      = [d[@"floatingButtonY"] doubleValue];
+    @synchronized (self) {
+        NSDictionary *d = [self loadDict];
+        if (!d.count) return;
+        if (d[@"enabled"])              self.enabled              = [d[@"enabled"] boolValue];
+        if (d[@"language"])             self.language             = [d[@"language"] integerValue];
+        if (d[@"preset"])               self.preset               = (CDEnginePreset)[d[@"preset"] integerValue];
+        if (d[@"trainingElo"])          self.trainingElo          = MAX(1320, MIN(3190, [d[@"trainingElo"] integerValue]));
+        if (d[@"skillLevel"])           self.skillLevel           = MAX(0, MIN(20, [d[@"skillLevel"] integerValue]));
+        if (d[@"threads"])              self.threads              = MAX(1, MIN(3, [d[@"threads"] integerValue]));
+        if (d[@"hashMB"])               self.hashMB               = MAX(16, MIN(64, [d[@"hashMB"] integerValue]));
+        if (d[@"moveTimeMs"])           self.moveTimeMs           = MAX(100, MIN(10000, [d[@"moveTimeMs"] integerValue]));
+        if (d[@"maxDepth"])             self.maxDepth             = MAX(0, MIN(40, [d[@"maxDepth"] integerValue]));
+        if (d[@"multiPV"])              self.multiPV              = MAX(1, MIN(3, [d[@"multiPV"] integerValue]));
+        if (d[@"showEvalBar"])          self.showEvalBar          = [d[@"showEvalBar"] boolValue];
+        if (d[@"showPVPreview"])        self.showPVPreview        = [d[@"showPVPreview"] boolValue];
+        if (d[@"showExplanationPanel"]) self.showExplanationPanel = [d[@"showExplanationPanel"] boolValue];
+        if (d[@"blunderSensitivity"])   self.blunderSensitivity   = (CDBlunderSensitivity)MAX(0, MIN(3, [d[@"blunderSensitivity"] integerValue]));
+        if (d[@"arrowStyle"])           self.arrowStyle           = (CDArrowStyle)MAX(0, MIN(2, [d[@"arrowStyle"] integerValue]));
+        if (d[@"theme"])                self.theme                = (CDThemeStyle)MAX(0, MIN(2, [d[@"theme"] integerValue]));
+        if (d[@"hintSide"])             self.hintSide             = (CDHintSide)MAX(0, MIN(3, [d[@"hintSide"] integerValue]));
+        if (d[@"panelPosition"])        self.panelPosition        = MAX(0, MIN(1, [d[@"panelPosition"] integerValue]));
+        if (d[@"diagnosticsEnabled"])   self.diagnosticsEnabled   = [d[@"diagnosticsEnabled"] boolValue];
+        if (d[@"whiteAtBottom"])        self.whiteAtBottom        = [d[@"whiteAtBottom"] boolValue];
+        if (d[@"floatingButtonX"])      self.floatingButtonX      = [d[@"floatingButtonX"] doubleValue];
+        if (d[@"floatingButtonY"])      self.floatingButtonY      = [d[@"floatingButtonY"] doubleValue];
+    }
 }
 
 - (void)save {
-    NSTimeInterval nowEpoch = [[NSDate date] timeIntervalSince1970];
-    NSDictionary *d = @{
-        @"_modifiedAt": @(nowEpoch),
-        @"enabled": @(self.enabled),
-        @"language": @(self.language),
-        @"preset": @(self.preset),
-        @"trainingElo": @(self.trainingElo),
-        @"skillLevel": @(self.skillLevel),
-        @"threads": @(self.threads),
-        @"hashMB": @(self.hashMB),
-        @"moveTimeMs": @(self.moveTimeMs),
-        @"maxDepth": @(self.maxDepth),
-        @"multiPV": @(self.multiPV),
-        @"showEvalBar": @(self.showEvalBar),
-        @"showPVPreview": @(self.showPVPreview),
-        @"showExplanationPanel": @(self.showExplanationPanel),
-        @"blunderSensitivity": @(self.blunderSensitivity),
-        @"arrowStyle": @(self.arrowStyle),
-        @"theme": @(self.theme),
-        @"panelPosition": @(self.panelPosition),
-        @"whiteAtBottom": @(self.whiteAtBottom),
-        @"diagnosticsEnabled": @(self.diagnosticsEnabled),
-        @"floatingButtonX": @(self.floatingButtonX),
-        @"floatingButtonY": @(self.floatingButtonY),
-    };
-
-    self.lastLocalSaveTime = CFAbsoluteTimeGetCurrent();
+    NSDictionary *d = nil;
+    @synchronized (self) {
+        NSTimeInterval nowEpoch = [[NSDate date] timeIntervalSince1970];
+        d = @{
+            @"_modifiedAt": @(nowEpoch),
+            @"enabled": @(self.enabled),
+            @"language": @(self.language),
+            @"preset": @(self.preset),
+            @"trainingElo": @(self.trainingElo),
+            @"skillLevel": @(self.skillLevel),
+            @"threads": @(self.threads),
+            @"hashMB": @(self.hashMB),
+            @"moveTimeMs": @(self.moveTimeMs),
+            @"maxDepth": @(self.maxDepth),
+            @"multiPV": @(self.multiPV),
+            @"showEvalBar": @(self.showEvalBar),
+            @"showPVPreview": @(self.showPVPreview),
+            @"showExplanationPanel": @(self.showExplanationPanel),
+            @"blunderSensitivity": @(self.blunderSensitivity),
+            @"arrowStyle": @(self.arrowStyle),
+            @"theme": @(self.theme),
+            @"hintSide": @(self.hintSide),
+            @"panelPosition": @(self.panelPosition),
+            @"whiteAtBottom": @(self.whiteAtBottom),
+            @"diagnosticsEnabled": @(self.diagnosticsEnabled),
+            @"floatingButtonX": @(self.floatingButtonX),
+            @"floatingButtonY": @(self.floatingButtonY),
+        };
+        self.lastLocalSaveTime = CFAbsoluteTimeGetCurrent();
+    }
 
     // Always persist to the app's own sandbox container first so in-app toggles never revert.
     [[NSUserDefaults standardUserDefaults] setObject:d forKey:kCDLocalDefaultsKey];
@@ -192,6 +200,7 @@ static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
         NSString *dir = [path stringByDeletingLastPathComponent];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
         if ([plistData writeToFile:path atomically:YES]) {
+            chmod(path.fileSystemRepresentation, 0666);
             wroteShared = YES;
         }
     }
@@ -202,39 +211,46 @@ static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
 
 - (chessdad::EngineConfig)toEngineConfigApplyingThermalCap:(BOOL)applyThermalCap {
     chessdad::EngineConfig cfg;
-    switch (self.preset) {
-        case CDEnginePresetFast:
-            cfg = chessdad::StockfishWrapper::presetFast();
-            break;
-        case CDEnginePresetMaxAccuracy:
-            cfg = chessdad::StockfishWrapper::presetMaxAccuracy();
-            break;
-        case CDEnginePresetTrainingElo:
-            cfg = chessdad::StockfishWrapper::presetTrainingElo((int)self.trainingElo);
-            break;
-        case CDEnginePresetBalanced:
-        default:
-            cfg = chessdad::StockfishWrapper::presetBalanced();
-            if (self.moveTimeMs >= 200) cfg.moveTimeMs = (int)self.moveTimeMs;
-            if (self.maxDepth > 0) cfg.maxDepth = (int)self.maxDepth;
-            break;
+    @synchronized (self) {
+        switch (self.preset) {
+            case CDEnginePresetFast:
+                cfg = chessdad::StockfishWrapper::presetFast();
+                break;
+            case CDEnginePresetMaxAccuracy:
+                cfg = chessdad::StockfishWrapper::presetMaxAccuracy();
+                break;
+            case CDEnginePresetTrainingElo:
+                cfg = chessdad::StockfishWrapper::presetTrainingElo((int)self.trainingElo);
+                break;
+            case CDEnginePresetBalanced:
+            default:
+                cfg = chessdad::StockfishWrapper::presetBalanced();
+                if (self.moveTimeMs >= 200) cfg.moveTimeMs = (int)self.moveTimeMs;
+                if (self.maxDepth > 0) cfg.maxDepth = (int)self.maxDepth;
+                break;
+        }
+        // Respect user-selected engine parameters across all presets.
+        cfg.threads = (int)MAX(1, MIN(3, self.threads));
+        cfg.hashMB  = (int)MAX(16, MIN(64, self.hashMB));
+        cfg.multiPV = (int)MAX(1, MIN(3, self.multiPV));
+        if (self.preset == CDEnginePresetTrainingElo) {
+            cfg.limitStrength = true;
+            cfg.elo = (int)MAX(1320, MIN(3190, self.trainingElo));
+        } else {
+            cfg.limitStrength = false;
+            cfg.skillLevel = (int)MAX(0, MIN(20, self.skillLevel));
+        }
     }
-    cfg.threads = (int)MAX(1, MIN(3, self.threads));
-    cfg.hashMB  = (int)MAX(16, MIN(128, self.hashMB));
-    cfg.multiPV = (int)MAX(1, MIN(3, self.multiPV));
-    if (!cfg.limitStrength) {
-        cfg.skillLevel = (int)MAX(0, MIN(20, self.skillLevel));
-    }
-
-    // iPhone 13 Pro Max (A15) thermal-throttling protection
     if (applyThermalCap) {
         NSProcessInfoThermalState thermal = NSProcessInfo.processInfo.thermalState;
         if (thermal == NSProcessInfoThermalStateSerious) {
-            cfg.threads = MIN(cfg.threads, 2);
-            cfg.moveTimeMs = MIN(cfg.moveTimeMs, 1000);
+            cfg.threads = MIN(cfg.threads, 1);
+            cfg.hashMB = MIN(cfg.hashMB, 32);
+            cfg.moveTimeMs = MIN(cfg.moveTimeMs, 1200);
         } else if (thermal == NSProcessInfoThermalStateCritical) {
             cfg.threads = 1;
-            cfg.moveTimeMs = MIN(cfg.moveTimeMs, 500);
+            cfg.hashMB = MIN(cfg.hashMB, 16);
+            cfg.moveTimeMs = MIN(cfg.moveTimeMs, 600);
         }
     }
     return cfg;

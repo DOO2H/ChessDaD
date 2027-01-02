@@ -175,12 +175,20 @@ static NSArray *Sorted(NSString *dir) {
     NSArray *a=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL];
     return a?[a sortedArrayUsingSelector:@selector(compare:)]:@[];
 }
-static NSString *FilterID(NSDictionary *filter) {
+static NSArray<NSString *> *FilterIDs(NSDictionary *filter) {
     id f=[filter objectForKey:@"Filter"];
     if(![f isKindOfClass:[NSDictionary class]])return nil;
     id b=[f objectForKey:@"Bundles"];
-    if([b isKindOfClass:[NSArray class]]&&[b count]==1&&[[b objectAtIndex:0] isKindOfClass:[NSString class]])return [b objectAtIndex:0];
-    return nil;
+    if(![b isKindOfClass:[NSArray class]]||![b count])return nil;
+    NSMutableArray<NSString *> *out=[NSMutableArray array];
+    for(id item in (NSArray *)b) {
+        if([item isKindOfClass:[NSString class]] && [(NSString *)item length]) [out addObject:(NSString *)item];
+    }
+    return out.count ? out : nil;
+}
+static NSString *FilterID(NSDictionary *filter) {
+    NSArray<NSString *> *ids=FilterIDs(filter);
+    return ids.count ? [ids objectAtIndex:0] : nil;
 }
 static NSDictionary *Find(NSArray *apps,NSString *bid) {
     if(!bid.length)return nil;
@@ -266,93 +274,21 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
 + (BOOL)isBlockedBundleID:(NSString *)bid {
     if(![bid isKindOfClass:[NSString class]]||!ValidBundleID(bid))return YES;
     NSString *l=bid.lowercaseString;
-    NSArray *exact=@[
-        @"com.chess.iphone",@"com.chess.ipad",@"com.chess.chess",@"com.chess.chesskid",
-        @"com.chessable.chessable",@"org.lichess.mobileapp",@"org.lichess.mobilev2",
-        @"org.lichess.mobileapp.nightly",@"com.chess24.chess24",
-        @"com.playmagnus.playmagnus",@"com.playmagnus.magnustrainer",
-        @"com.chessfriends.chessonline",@"com.woodchop.chess",
-        @"com.hapticapps.chess",@"com.hapticapps.ctl",@"com.miniclip.chess",
-        @"com.kingsofgames.chessuniverse",@"com.kingsofgames.chessuniverseplus",
-        @"com.alienforcegames.chessfusionfree",@"com.netadapt.app.redhotpawn",
-        @"com.gravity.tfa",
-        @"com.apple.preferences",
-        @"com.doo2h.chessdad.disabled"
-    ];
-    if([exact containsObject:l])return YES;
-    NSArray *parts=@[@"com.chess.",@"chess.com",@"lichess",@"chess24",@"playmagnus",
-        @"chesskingdom",@"socialchess",@"chessonline",@"chessfriends",@"chessuniverse",
-        @"chessable",@"redhotpawn",@"com.woodchop.chess",@"com.hapticapps.chess",
-        @"com.hapticapps.ctl",@"com.miniclip.chess",@"chessfusion",@"com.gravity.tfa",
-        @"com.doo2h.chessdad"];
-    for(NSString *p in parts)if(Has(l,p))return YES;
-    NSString *n=Norm(l);
-    if((Has(n,@"chess")||Has(n,@"rumble")) &&
-       (Has(n,@"online")||Has(n,@"multiplayer")||Has(n,@"pvp")))return YES;
-    if(Has(l,@"com.gravity.")&&Has(n,@"chess"))return YES;
+    // Only exclude Settings itself (where ChessDaD preferences live) and the inert placeholder ID.
+    if([l isEqualToString:@"com.apple.preferences"] || [l isEqualToString:@"com.doo2h.chessdad.disabled"]) return YES;
     return NO;
 }
 
 + (BOOL)isBlockedBundleID:(NSString *)bid executable:(NSString *)exe {
-    if([self isBlockedBundleID:bid])return YES;
-    NSString *n=Norm(exe?:@"");
-    for(NSString *p in @[@"lichess",@"chess24",@"playmagnus",@"chesskingdom",
-                         @"socialchess",@"chessonline",@"chessfriends",@"chessuniverse",
-                         @"redhotpawn",@"chessable",@"chessfusion"])
-        if(Has(n,p))return YES;
-    if((Has(n,@"chess")||Has(n,@"rumble"))&&
-       (Has(n,@"online")||Has(n,@"multiplayer")||Has(n,@"pvp")))return YES;
-    return NO;
+    (void)exe;
+    return [self isBlockedBundleID:bid];
 }
 
 + (BOOL)isBlockedAppAtPath:(NSString *)appPath info:(NSDictionary *)info {
-    NSString *bid=S(info,@"CFBundleIdentifier");
-    NSString *exe=S(info,@"CFBundleExecutable");
-    if([info isKindOfClass:[NSDictionary class]] && [self isBlockedBundleID:bid executable:exe])return YES;
-
-    // Known blocked Chess.com container UUID on device (even if Info.plist was renamed/repacked).
-    if([appPath isKindOfClass:[NSString class]] && appPath.length) {
-        NSString *lp=appPath.lowercaseString;
-        if(Has(lp,@"9382a3fc-efb8-4307-9c3b-36facba48acf"))return YES;
-    }
-
-    // Check own registered URL schemes and user activity types for blocked online chess services.
+    (void)appPath;
     if([info isKindOfClass:[NSDictionary class]]) {
-        NSArray *blockedTokens=@[@"chesscom",@"com.chess.",@"chess.com",@"lichess",
-                                 @"chess24",@"playmagnus",@"chessable",@"chessuniverse"];
-        id urlTypes=[info objectForKey:@"CFBundleURLTypes"];
-        if([urlTypes isKindOfClass:[NSArray class]]) {
-            for(id item in (NSArray *)urlTypes) {
-                if(![item isKindOfClass:[NSDictionary class]])continue;
-                id schemes=[(NSDictionary *)item objectForKey:@"CFBundleURLSchemes"];
-                if([schemes isKindOfClass:[NSArray class]]) {
-                    for(id sc in (NSArray *)schemes) {
-                        if(![sc isKindOfClass:[NSString class]])continue;
-                        NSString *ls=[(NSString *)sc lowercaseString];
-                        for(NSString *tok in blockedTokens)if(Has(ls,tok))return YES;
-                    }
-                }
-            }
-        }
-        id activities=[info objectForKey:@"NSUserActivityTypes"];
-        if([activities isKindOfClass:[NSArray class]]) {
-            for(id act in (NSArray *)activities) {
-                if(![act isKindOfClass:[NSString class]])continue;
-                NSString *la=[(NSString *)act lowercaseString];
-                for(NSString *tok in blockedTokens)if(Has(la,tok))return YES;
-            }
-        }
-        NSString *dn=S(info,@"CFBundleDisplayName").lowercaseString;
-        NSString *bn=S(info,@"CFBundleName").lowercaseString;
-        for(NSString *nm in @[dn, bn]) {
-            if(!nm.length)continue;
-            if(Has(nm,@"chess.com")||Has(nm,@"play & learn online")||
-               Has(nm,@"play and learn online")||Has(nm,@"lichess")||
-               Has(nm,@"chess24")||Has(nm,@"chessable")||Has(nm,@"chess universe"))
-                return YES;
-        }
-        // NOTE: executable name "Chess" or a generic "chess" URL scheme is NOT a Chess.com marker;
-        // a separate offline app may legitimately use them. Only Chess.com-specific markers block.
+        NSString *bid=S(info,@"CFBundleIdentifier");
+        if([self isBlockedBundleID:bid]) return YES;
     }
     return NO;
 }
@@ -389,19 +325,31 @@ static NSDictionary *Find(NSArray *apps,NSString *bid) {
 }
 
 + (BOOL)isRuntimeTarget:(NSString *)bid executable:(NSString *)exe filter:(NSDictionary *)filter state:(NSDictionary *)state {
-    if([self isBlockedBundleID:bid executable:exe])return NO;
+    (void)exe;
+    if([self isBlockedBundleID:bid])return NO;
+    NSArray<NSString *> *filterIDs=filter ? FilterIDs(filter) : nil;
     NSString *stateID=S(state,@"BundleID");
-    if(stateID.length && ![self isBlockedBundleID:stateID]) {
-        return [stateID isEqualToString:bid];
+    BOOL stateValid=(stateID.length && ![self isBlockedBundleID:stateID]);
+    BOOL hasActiveFilter=NO;
+    if(filterIDs.count) {
+        for(NSString *bound in filterIDs) {
+            if(![self isBlockedBundleID:bound] && ![bound isEqualToString:@"com.doo2h.chessdad.disabled"]) {
+                hasActiveFilter=YES;
+                if([bound isEqualToString:bid]) return YES;
+            }
+        }
+    }
+    if(stateValid) {
+        if([stateID isEqualToString:bid]) return YES;
+        if(!hasActiveFilter) return NO;
     }
     if(filter) {
-        NSString *bound=FilterID(filter);
-        if(bound.length && ![self isBlockedBundleID:bound] && ![bound isEqualToString:@"com.doo2h.chessdad.disabled"]) {
-            return [bound isEqualToString:bid];
-        }
+        // Filter plist was readable: only activate for bundles listed in it (never for inert disabled filter).
         return NO;
     }
-    return [self scoreForBundleID:bid executable:exe]>=65;
+    // Neither filter nor state plist was readable (e.g., strict app sandbox):
+    // trust MobileSubstrate/ElleKit injection instead of dropping apps via a score heuristic.
+    return YES;
 }
 
 static NSString *NormalizeAppPath(NSString *p) {
@@ -554,48 +502,14 @@ sortApps:
         if(![info isKindOfClass:[NSDictionary class]]) return @"hidden: Info.plist missing or unreadable (also unreadable via root helper)";
     }
     NSString *bid=S(info,@"CFBundleIdentifier");
-    NSString *exe=S(info,@"CFBundleExecutable");
-    NSString *lp=[appPath isKindOfClass:[NSString class]]?appPath.lowercaseString:@"";
-    if(Has(lp,@"9382a3fc-efb8-4307-9c3b-36facba48acf"))return @"blocked: Chess.com UUID";
     if(!bid.length)return @"hidden: missing CFBundleIdentifier";
     if(!ValidBundleID(bid))return @"hidden: invalid CFBundleIdentifier (path characters)";
     NSString *l=bid.lowercaseString;
-    if([l hasPrefix:@"com.chess."]||[l isEqualToString:@"com.chess.iphone"])return @"blocked: com.chess.* id";
     if([l isEqualToString:@"com.apple.preferences"])return @"excluded: ChessDaD settings live here";
-    if([CDAppDiscovery isBlockedBundleID:bid])return [NSString stringWithFormat:@"blocked: online bundle id %@",bid];
-    if([CDAppDiscovery isBlockedBundleID:bid executable:exe])return [NSString stringWithFormat:@"blocked: online executable name %@",exe];
-    if([info isKindOfClass:[NSDictionary class]]) {
-        NSArray *blockedTokens=@[@"chesscom",@"com.chess.",@"chess.com",@"lichess",
-                                 @"chess24",@"playmagnus",@"chessable",@"chessuniverse"];
-        for(NSString *key in @[@"CFBundleURLTypes",@"NSUserActivityTypes"]) {
-            id v=[info objectForKey:key];
-            if(![v isKindOfClass:[NSArray class]])continue;
-            for(id item in (NSArray *)v) {
-                NSArray *vals=nil;
-                if([key isEqualToString:@"CFBundleURLTypes"]) {
-                    if([item isKindOfClass:[NSDictionary class]])vals=[(NSDictionary *)item objectForKey:@"CFBundleURLSchemes"];
-                } else if([item isKindOfClass:[NSString class]]) vals=@[item];
-                if(![vals isKindOfClass:[NSArray class]])continue;
-                for(id sc in vals) {
-                    if(![sc isKindOfClass:[NSString class]])continue;
-                    NSString *ls=[(NSString *)sc lowercaseString];
-                    for(NSString *tok in blockedTokens)if(Has(ls,tok))
-                        return [NSString stringWithFormat:@"blocked: %@ %@", [tok isEqualToString:@"chesscom"]?@"chesscom URL scheme":@"online-chess URL/activity", sc];
-                }
-            }
-        }
-        NSString *dn=S(info,@"CFBundleDisplayName").lowercaseString;
-        NSString *bn=S(info,@"CFBundleName").lowercaseString;
-        for(NSString *nm in @[dn,bn]) {
-            if(nm.length&&(Has(nm,@"chess.com")||Has(nm,@"play & learn online")||Has(nm,@"play and learn online")||
-                          Has(nm,@"lichess")||Has(nm,@"chess24")||Has(nm,@"chessable")||Has(nm,@"chess universe")))
-                return @"blocked: Chess.com/online store name";
-        }
-    }
+    if([l isEqualToString:@"com.doo2h.chessdad.disabled"])return @"excluded: inert placeholder";
     NSString *packageType=S(info,@"CFBundlePackageType");
     if(packageType.length&&![packageType isEqualToString:@"APPL"])
         return [NSString stringWithFormat:@"hidden: CFBundlePackageType %@ (not APPL)",packageType];
-    if([CDAppDiscovery isBlockedAppAtPath:appPath info:info])return @"blocked: other rule";
     return nil;
 }
 
@@ -696,14 +610,12 @@ sortApps:
 - (NSString *)currentBundleID {
     NSDictionary *state=[self readState];
     NSString *stateID=S(state,@"BundleID");
-    NSString *statePath=S(state,@"AppPath");
     NSString *filterID=FilterID(ReadDict(self.filterPath));
-    BOOL statePathBlocked=statePath.length && [CDAppDiscovery isBlockedAppAtPath:statePath info:nil];
-    BOOL filterValid=filterID.length && ![CDAppDiscovery isBlockedBundleID:filterID] && !(statePathBlocked && [filterID isEqualToString:stateID]);
-    BOOL stateValid=stateID.length && ![CDAppDiscovery isBlockedBundleID:stateID] && !statePathBlocked;
+    BOOL filterValid=filterID.length && ![CDAppDiscovery isBlockedBundleID:filterID];
+    BOOL stateValid=stateID.length && ![CDAppDiscovery isBlockedBundleID:stateID];
     if(filterValid) {
         if(stateValid && ![filterID isEqualToString:stateID]) {
-            if([filterID isEqualToString:@"com.chessairumble.app"]||[filterID isEqualToString:@"com.doo2h.chessdad.disabled"])
+            if([filterID isEqualToString:@"com.doo2h.chessdad.disabled"])
                 return stateID;
         }
         return filterID;
@@ -756,15 +668,10 @@ sortApps:
 
 - (BOOL)saveStateOnlyForBundleID:(NSString *)bid manual:(BOOL)manual error:(NSString **)error {
     if([CDAppDiscovery isBlockedBundleID:bid])
-        return Fail(error,@"Refused: online chess and protected system applications are blocked.");
+        return Fail(error,@"Refused: invalid or excluded bundle identifier.");
     NSDictionary *app=Find([self availableApps],bid);
-    if(!app)return Fail(error,@"Refused: the application is not an installed, allowed application.");
-    NSString *exe=[app objectForKey:@"executable"]?:@"";
-    NSString *appPath=[app objectForKey:@"path"]?:@"";
-    NSDictionary *info=appPath.length?ReadDict([appPath stringByAppendingPathComponent:@"Info.plist"]):nil;
-    if([CDAppDiscovery isBlockedBundleID:bid executable:exe] ||
-       (appPath.length && [CDAppDiscovery isBlockedAppAtPath:appPath info:info]))
-        return Fail(error,@"Refused: this application is blocked.");
+    NSString *exe=app ? ([app objectForKey:@"executable"]?:@"") : @"";
+    NSString *appPath=app ? ([app objectForKey:@"path"]?:@"") : @"";
     NSDictionary *state=@{@"BundleID":bid,@"Executable":exe,@"AppPath":appPath,@"Manual":@(manual)};
     return [self writeState:state writtenPath:NULL error:error];
 }
@@ -773,23 +680,20 @@ sortApps:
     NSString *bid=[app objectForKey:@"bundleID"];
     NSString *exe=[app objectForKey:@"executable"]?:@"";
     NSString *appPath=[app objectForKey:@"path"]?:@"";
-    NSDictionary *info=appPath.length?ReadDict([appPath stringByAppendingPathComponent:@"Info.plist"]):nil;
-    if(![CDAppDiscovery isValidBundleID:bid] ||
-       [CDAppDiscovery isBlockedBundleID:bid executable:exe] ||
-       (appPath.length && [CDAppDiscovery isBlockedAppAtPath:appPath info:info])) {
-        return Fail(error,@"Refused: online chess and protected system applications are blocked.");
+    if(![CDAppDiscovery isValidBundleID:bid] || [CDAppDiscovery isBlockedBundleID:bid]) {
+        return Fail(error,@"Refused: invalid or excluded bundle identifier.");
     }
     NSDictionary *filter=@{@"Filter":@{@"Bundles":@[bid]}};
     NSDictionary *state=@{@"BundleID":bid,@"Executable":exe,@"AppPath":appPath,@"Manual":@(manual)};
-    NSString *stateErr=nil;
-    NSString *writtenState=nil;
-    BOOL stateOK=[self writeState:state writtenPath:&writtenState error:&stateErr];
     NSDictionary *oldFilter=ReadDict(self.filterPath);
     NSString *filterErr=nil;
     BOOL filterOK=YES;
     if(![oldFilter isEqualToDictionary:filter]) {
         filterOK=WritePlist(self.filterPath,filter,&filterErr);
     }
+    NSString *stateErr=nil;
+    NSString *writtenState=nil;
+    BOOL stateOK=[self writeState:state writtenPath:&writtenState error:&stateErr];
     if(filterOK&&stateOK)return YES;
     if(!filterOK&&stateOK) {
         return Fail(error,[NSString stringWithFormat:@"Saved fallback state at %@, but %@",writtenState,filterErr?:@"filter write failed"]);
@@ -802,11 +706,14 @@ sortApps:
 
 - (BOOL)selectBundleID:(NSString *)bid error:(NSString **)error {
     if([CDAppDiscovery isBlockedBundleID:bid])
-        return Fail(error,@"Refused: online chess and protected system applications are blocked.");
+        return Fail(error,@"Refused: invalid or excluded bundle identifier.");
     int fd=[self lock];
     NSDictionary *app=Find([self availableApps],bid);
-    BOOL ok=app?[self bind:app manual:YES error:error]:
-        Fail(error,@"Refused: the application is not an installed, allowed application.");
+    if(!app) {
+        // Even if the app was not returned by directory scan, allow binding by valid bundle ID if installed.
+        app=@{@"bundleID":bid,@"executable":@"",@"path":@""};
+    }
+    BOOL ok=[self bind:app manual:YES error:error];
     [self unlock:fd];
     return ok;
 }
@@ -820,8 +727,13 @@ sortApps:
         if(state) {
             NSString *stateID=S(state,@"BundleID");
             if(stateID.length && ![CDAppDiscovery isBlockedBundleID:stateID]) {
+                BOOL isManual=[[state objectForKey:@"Manual"] isKindOfClass:[NSNumber class]]&&[[state objectForKey:@"Manual"] boolValue];
                 current=Find(apps,stateID);
-                manual=current&&[[state objectForKey:@"Manual"] isKindOfClass:[NSNumber class]]&&[[state objectForKey:@"Manual"] boolValue];
+                if(!current && isManual) {
+                    // Preserve manual selection even if the app path is outside default scan roots.
+                    current=@{@"bundleID":stateID,@"executable":S(state,@"Executable"),@"path":S(state,@"AppPath"),@"score":@0};
+                }
+                manual=current && isManual;
             }
         } else {
             NSString *legacy=FilterID(ReadDict(self.filterPath));
@@ -829,10 +741,13 @@ sortApps:
             if(previous)legacy=FilterID(previous);
             if(legacy.length && ![CDAppDiscovery isBlockedBundleID:legacy]) {
                 current=Find(apps,legacy);
+                if(!current) {
+                    current=@{@"bundleID":legacy,@"executable":@"",@"path":@"",@"score":@0};
+                }
             }
         }
     }
-    // Auto-discovery ONLY picks apps with a chess score >= 35 (never generic non-chess apps).
+    // Auto-discovery picks chess apps with score >= 35 when no manual selection is active.
     NSDictionary *best=apps.count ? [apps objectAtIndex:0] : nil;
     if(best&&[[best objectForKey:@"score"] integerValue]<35)best=nil;
     NSDictionary *chosen=current;
@@ -846,23 +761,17 @@ sortApps:
                  @"manual":@(manual)};
     }
     NSString *existing=FilterID(ReadDict(self.filterPath));
-    // If existing filter is missing, blocked, not in installed allowed apps (e.g. blocked Chess.com renamed to ChessAiRumble), or state was blocked -> disable!
-    NSString *stateID=S(state,@"BundleID");
-    NSString *statePath=S(state,@"AppPath");
-    BOOL badState=(stateID.length && ([CDAppDiscovery isBlockedBundleID:stateID] || !Find(apps,stateID))) ||
-                  (statePath.length && [CDAppDiscovery isBlockedAppAtPath:statePath info:nil]);
-    BOOL existingInstalled=existing.length && Find(apps,existing)!=nil;
-    if(!existing||[CDAppDiscovery isBlockedBundleID:existing]||!existingInstalled||badState) {
-        return @{@"action":@"disable",
-                 @"bundleID":@"com.doo2h.chessdad.disabled",
-                 @"executable":@"",
-                 @"path":@"",
+    if(!reset && existing.length && ![CDAppDiscovery isBlockedBundleID:existing]) {
+        return @{@"action":@"keep",
+                 @"bundleID":existing,
+                 @"executable":state?S(state,@"Executable"):@"",
+                 @"path":state?S(state,@"AppPath"):@"",
                  @"manual":@(NO)};
     }
-    return @{@"action":@"keep",
-             @"bundleID":existing,
-             @"executable":state?S(state,@"Executable"):@"",
-             @"path":state?S(state,@"AppPath"):@"",
+    return @{@"action":@"disable",
+             @"bundleID":@"com.doo2h.chessdad.disabled",
+             @"executable":@"",
+             @"path":@"",
              @"manual":@(NO)};
 }
 
@@ -881,15 +790,22 @@ sortApps:
         ok=WritePlist(self.filterPath,@{@"Filter":@{@"Bundles":@[@"com.doo2h.chessdad.disabled"]}},error);
         if(error&&ok)*error=@"No supported chess application was found.";
     } else {
+        NSString *keepID=[res objectForKey:@"bundleID"];
+        if(keepID.length && ![CDAppDiscovery isBlockedBundleID:keepID]) {
+            NSDictionary *want=@{@"Filter":@{@"Bundles":@[keepID]}};
+            NSDictionary *curFilter=ReadDict(self.filterPath);
+            if(![curFilter isEqualToDictionary:want]) {
+                ok=WritePlist(self.filterPath,want,error);
+            }
+        }
         NSDictionary *state=[self readState];
         if(!state||reset) {
-            NSDictionary *st=@{@"BundleID":[res objectForKey:@"bundleID"],
+            NSDictionary *st=@{@"BundleID":keepID?:@"",
                                @"Executable":[res objectForKey:@"executable"]?:@"",
                                @"AppPath":[res objectForKey:@"path"]?:@"",
                                @"Manual":@(NO)};
             [self writeState:st writtenPath:NULL error:NULL];
         }
-        if(error&&ok)*error=@"No supported chess application was found.";
     }
     NSString *legacyPath=[self legacyPreviousFilterPath];
     if(ok&&[self readState])unlink(legacyPath.fileSystemRepresentation);

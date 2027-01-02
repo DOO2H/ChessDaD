@@ -7,6 +7,7 @@ void CDInstallAltStackForCurrentThread(void);
 
 + (void)logWithJailbreakRoot:(NSString *)jbRoot tag:(NSString *)tag message:(NSString *)message;
 + (void)logTag:(NSString *)tag format:(NSString *)format, ... NS_FORMAT_FUNCTION(2, 3);
++ (void)setVerboseBreadcrumbsEnabled:(BOOL)enabled;
 + (void)breadcrumb:(NSString *)stage;
 + (void)breadcrumbWithJailbreakRoot:(NSString *)jbRoot stage:(NSString *)stage;
 + (NSString *)lastBreadcrumb;

@@ -37,13 +37,18 @@ public:
     BoardRect lastRect;
 
     TrackerResult process(const RGBImage& image,BoardRect hint,const TrackerInput& input={},bool forceCalibration=false);
-    void requestResync(){tracked_=false;history_.clear();}
+    void requestResync(){tracked_=false;displayed_=false;haveSig_=false;haveFrame_=false;badReads_=0;history_.clear();}
     bool hasTrackedPosition() const{return tracked_;}
 
 private:
     bool tracked_=false;
     bool atStart_=false;
     bool displayed_=false;
+    bool haveSig_=false;
+    bool haveFrame_=false;
+    int badReads_=0;
+    std::array<uint8_t,64> sigMean_{}, sigContrast_{};
+    std::array<uint8_t,64> frameMean_{}, frameContrast_{};
     std::vector<ChessBoard> history_;
     std::optional<ChessBoard> resolve(const RGBImage& image,const std::array<Piece,64>& squares,
                                       const TrackerInput& input,TrackerResult& result);

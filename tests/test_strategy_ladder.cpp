@@ -1,4 +1,5 @@
 #include "../src/core/CDStrategyLadder.hpp"
+#include "../src/core/CDWebPick.hpp"
 #include <cassert>
 #include <iostream>
 using namespace chessdad;
@@ -9,33 +10,47 @@ int main() {
     ok(defaultStrategy(true) == Strategy::WindowSnapshot, "vision-only host starts at window-snapshot");
     ok(defaultStrategy(false) == Strategy::NativeReflection, "native host starts at native-reflection");
 
-    // Chrome v1.0.8 crash stage was capture.snapshot (marker not yet advanced), even though snapshot succeeded.
     Strategy s = nextStrategy(Strategy::WindowSnapshot, "capture.snapshot", true);
     ok(s == Strategy::WebViewSnapshot, "window-snapshot crash at capture.snapshot demotes to wkwebview-snapshot");
     s = nextStrategy(s, "capture.snapshot.web", true);
     ok(s == Strategy::ManualTap, "wkwebview crash demotes to screen-only-manual");
     s = nextStrategy(s, "capture.vision.detect", true);
-    ok(s == Strategy::Disabled, "manual crash at shared stage disables only after ladder exhausted");
+    ok(s == Strategy::ManualTap, "ladder floors at screen-only-manual and never permanently disables");
 
     s = nextStrategy(Strategy::NativeReflection, "capture.reflect", false);
     ok(s == Strategy::WindowSnapshot, "native reflection crash demotes to window-snapshot");
 
-    // Shared post-snapshot stage: every later strategy still runs it, so demotion walks one step.
     s = nextStrategy(Strategy::WindowSnapshot, "capture.discovery.report", true);
-    ok(s == Strategy::WebViewSnapshot, "shared stage demotes one step");
+    ok(s == Strategy::WindowSnapshot, "shared stage does not demote");
+    s = nextStrategy(Strategy::WebViewSnapshot, "capture.vision.detect", true);
+    ok(s == Strategy::WebViewSnapshot, "vision crash does not demote");
 
     ok(!strategyUsesStage(Strategy::WebViewSnapshot, "capture.snapshot"), "wkwebview strategy does not use window snapshot stage");
     ok(strategyUsesStage(Strategy::WindowSnapshot, "capture.snapshot"), "window strategy uses window snapshot stage");
     ok(!strategyUsesStage(Strategy::WindowSnapshot, "capture.reflect"), "window strategy does not reflect");
+    ok(strategyFromName("disabled", Strategy::WindowSnapshot) == Strategy::ManualTap, "legacy disabled profile recovers to manual-tap");
 
-    // Simulate repeated crash loop: each launch demotes; must terminate at Disabled, never loop.
     Strategy cur = Strategy::WindowSnapshot;
-    int steps = 0;
-    while (cur != Strategy::Disabled && steps < 10) {
+    for (int i = 0; i < 6; ++i) {
         cur = nextStrategy(cur, "capture.snapshot", true);
-        steps++;
     }
-    ok(cur == Strategy::Disabled && steps <= 3, "crash loop terminates at disabled within ladder length");
+    ok(cur == Strategy::ManualTap, "repeated crash healing settles safely at screen-only-manual");
+
+    WebCandidate hiddenBoard;
+    hiddenBoard.hasWindow = true;
+    hiddenBoard.hidden = true;
+    hiddenBoard.w = 390;
+    hiddenBoard.h = 390;
+    hiddenBoard.visibleArea = 390 * 390;
+    WebCandidate tiny;
+    tiny.hasWindow = true;
+    tiny.w = 20;
+    tiny.h = 20;
+    tiny.visibleArea = 400;
+    std::vector<WebCandidate> cands = {tiny, hiddenBoard};
+    ok(pickVisibleWebView(cands) < 0, "hidden board is not the strict pick");
+    ok(pickFallbackWebView(cands) == 1, "large attached web view is the fallback pick");
+
     std::cout << "ladder tests passed: " << passed << "\n";
     return 0;
 }

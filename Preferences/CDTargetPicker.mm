@@ -81,17 +81,29 @@
     self.title=@"التطبيق المستهدف";
     self.tableView.rowHeight=UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight=64;
+    UIBarButtonItem *refreshBtn = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
+                             target:self
+                             action:@selector(manualRefreshApps)];
+    if (self.navigationItem.rightBarButtonItem) {
+        self.navigationItem.rightBarButtonItems = @[self.navigationItem.rightBarButtonItem, refreshBtn];
+    } else {
+        self.navigationItem.rightBarButtonItem = refreshBtn;
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    // Read current binding directly without overwriting manual selections via `helper auto`.
-    [self readState];
+    // Load cached list immediately without rescanning 500+ apps; only scan once if cache is empty.
+    [self readStateForceRefresh:NO];
 }
 
-- (void)readState {
-    CDAppDiscovery *d=[CDAppDiscovery systemDiscovery];
-    self.apps=[d availableApps];
+- (void)manualRefreshApps {
+    [self readStateForceRefresh:YES];
+}
+
+- (void)applyApps:(NSArray<NSDictionary *> *)apps discovery:(CDAppDiscovery *)d {
+    self.apps = apps ?: @[];
     NSMutableArray<NSDictionary *> *u=[NSMutableArray array];
     NSMutableArray<NSDictionary *> *s=[NSMutableArray array];
     for(NSDictionary *app in self.apps) {
@@ -105,6 +117,33 @@
     self.automatic=[d isAutomatic];
     [self.tableView reloadData];
     if(self.onChange)self.onChange();
+}
+
+- (void)readState {
+    [self readStateForceRefresh:NO];
+}
+
+- (void)readStateForceRefresh:(BOOL)forceRefresh {
+    CDAppDiscovery *d=[CDAppDiscovery systemDiscovery];
+    if (!forceRefresh && [d hasCachedApps]) {
+        // Instant 0ms load from one-time memory/disk cache — zero rescan lag!
+        [self applyApps:[d availableApps] discovery:d];
+        return;
+    }
+    if (self.busy) return;
+    self.busy = YES;
+    self.status = forceRefresh
+        ? @"جاري تحديث قائمة التطبيقات... • Refreshing apps..."
+        : @"جاري فحص التطبيقات مرة واحدة وحفظها... • Scanning apps once...";
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<NSDictionary *> *scanned = [d availableAppsForceRefresh:forceRefresh];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.busy = NO;
+            self.status = nil;
+            [self applyApps:scanned discovery:d];
+        });
+    });
 }
 
 - (void)refreshDiscovering:(BOOL)discover {

@@ -474,12 +474,95 @@ static void CollectApps(NSString *dir, int depth, NSMutableArray<NSString *> *fo
     return found;
 }
 
-- (NSArray<NSDictionary *> *)availableApps {
+static NSMutableDictionary<NSString *, NSArray<NSDictionary *> *> *CDAppsMemoryCache(void) {
+    static NSMutableDictionary<NSString *, NSArray<NSDictionary *> *> *cache = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSMutableDictionary alloc] init];
+    });
+    return cache;
+}
+
+- (NSString *)appsCacheKey {
+    NSString *st = self.statePath ?: @"";
+    NSString *dirs = self.scanDirectories.count ? [self.scanDirectories componentsJoinedByString:@"|"] : @"";
+    return [NSString stringWithFormat:@"%@::%@", st, dirs];
+}
+
+- (NSArray<NSString *> *)appsCachePaths {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSString *sp in [self allStatePaths]) {
+        NSString *dir = [sp stringByDeletingLastPathComponent];
+        if (!dir.length) continue;
+        NSString *p = [dir stringByAppendingPathComponent:@"apps-cache.plist"];
+        if (![paths containsObject:p]) [paths addObject:p];
+    }
+    return paths;
+}
+
+- (NSArray<NSDictionary *> *)readAppsDiskCache {
+    NSString *wantKey = [self appsCacheKey];
+    for (NSString *p in [self appsCachePaths]) {
+        NSDictionary *d = ReadDict(p);
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        if (![[d objectForKey:@"version"] isEqual:@2]) continue;
+        NSString *k = S(d, @"key");
+        if (k.length && ![k isEqualToString:wantKey]) continue;
+        id list = [d objectForKey:@"apps"];
+        if ([list isKindOfClass:[NSArray class]] && [(NSArray *)list count] > 0) {
+            return (NSArray<NSDictionary *> *)list;
+        }
+    }
+    return nil;
+}
+
+- (void)writeAppsDiskCache:(NSArray<NSDictionary *> *)apps {
+    if (!apps.count) return;
+    NSDictionary *payload = @{
+        @"version": @2,
+        @"key": [self appsCacheKey] ?: @"",
+        @"savedAt": @([[NSDate date] timeIntervalSince1970]),
+        @"apps": apps
+    };
+    for (NSString *p in [self appsCachePaths]) {
+        if (WritePlist(p, payload, NULL)) break;
+    }
+}
+
+- (NSArray<NSDictionary *> *)cachedAppsIfPresent {
+    NSString *key = [self appsCacheKey];
+    @synchronized([CDAppDiscovery class]) {
+        NSArray<NSDictionary *> *mem = [CDAppsMemoryCache() objectForKey:key];
+        if (mem.count) return mem;
+    }
+    NSArray<NSDictionary *> *disk = [self readAppsDiskCache];
+    if (disk.count) {
+        @synchronized([CDAppDiscovery class]) {
+            [CDAppsMemoryCache() setObject:disk forKey:key];
+        }
+        return disk;
+    }
+    return nil;
+}
+
+- (BOOL)hasCachedApps {
+    return [self cachedAppsIfPresent] != nil;
+}
+
+- (void)invalidateAppsCache {
+    NSString *key = [self appsCacheKey];
+    @synchronized([CDAppDiscovery class]) {
+        [CDAppsMemoryCache() removeObjectForKey:key];
+    }
+    for (NSString *p in [self appsCachePaths]) {
+        unlink(p.fileSystemRepresentation);
+    }
+}
+
+- (NSArray<NSDictionary *> *)scanAllAvailableApps {
     NSMutableArray *out=[NSMutableArray array];
     NSMutableSet *seen=[NSMutableSet set];
     for(NSString *p in [self allAppBundlePaths]) [self addApp:p to:out seen:seen];
-    goto sortApps;
-sortApps:
     for(NSUInteger i=1;i<out.count;i++) {
         NSDictionary *item=[out objectAtIndex:i];
         NSUInteger j=i;
@@ -494,6 +577,28 @@ sortApps:
         [out replaceObjectAtIndex:j withObject:item];
     }
     return out;
+}
+
+- (NSArray<NSDictionary *> *)availableAppsForceRefresh:(BOOL)forceRefresh {
+    if (!forceRefresh) {
+        NSArray<NSDictionary *> *cached = [self cachedAppsIfPresent];
+        if (cached) return cached;
+    } else {
+        [self invalidateAppsCache];
+    }
+    NSArray<NSDictionary *> *scanned = [self scanAllAvailableApps];
+    if (scanned.count) {
+        NSString *key = [self appsCacheKey];
+        @synchronized([CDAppDiscovery class]) {
+            [CDAppsMemoryCache() setObject:scanned forKey:key];
+        }
+        [self writeAppsDiskCache:scanned];
+    }
+    return scanned;
+}
+
+- (NSArray<NSDictionary *> *)availableApps {
+    return [self availableAppsForceRefresh:NO];
 }
 
 + (NSString *)hiddenReasonForAppAtPath:(NSString *)appPath info:(NSDictionary *)info {
@@ -568,6 +673,37 @@ sortApps:
     return s;
 }
 
+- (NSString *)cachedAppsSummaryReport {
+    NSMutableString *s = [NSMutableString stringWithString:@"--- Discovered Apps (Cached Summary — Zero Rescan) ---\n"];
+    NSDictionary *cur = [self currentApp];
+    if (cur) {
+        [s appendFormat:@"Target app: %@ (%@) path=%@\n",
+         cur[@"displayName"] ?: @"(none)", cur[@"bundleID"] ?: @"(none)", cur[@"path"] ?: @""];
+    } else {
+        [s appendString:@"Target app: (none)\n"];
+    }
+    NSArray<NSDictionary *> *cached = [self cachedAppsIfPresent];
+    if (cached.count) {
+        NSUInteger userCount = 0, sysCount = 0;
+        NSMutableArray<NSString *> *chessApps = [NSMutableArray array];
+        for (NSDictionary *a in cached) {
+            BOOL sys = [[a objectForKey:@"isSystemApp"] boolValue] || [CDAppDiscovery isSystemAppPath:[a objectForKey:@"path"]];
+            if (sys) sysCount++; else userCount++;
+            if ([[a objectForKey:@"score"] integerValue] >= 35) {
+                [chessApps addObject:[NSString stringWithFormat:@"%@ (%@)", a[@"displayName"] ?: @"", a[@"bundleID"] ?: @""]];
+            }
+        }
+        [s appendFormat:@"Cached apps: %lu total (%lu user, %lu system)\n",
+         (unsigned long)cached.count, (unsigned long)userCount, (unsigned long)sysCount];
+        if (chessApps.count) {
+            [s appendFormat:@"Chess apps: %@\n", [chessApps componentsJoinedByString:@", "]];
+        }
+    } else {
+        [s appendString:@"Apps cache: not populated yet (open Target Application once to build cache)\n"];
+    }
+    return s;
+}
+
 - (NSArray<NSString *> *)allStatePaths {
     NSMutableArray *paths=[NSMutableArray array];
     if(self.statePath.length)[paths addObject:self.statePath];
@@ -630,7 +766,55 @@ sortApps:
     if(!stateID.length||[CDAppDiscovery isBlockedBundleID:stateID])return YES;
     return ![[state objectForKey:@"Manual"] isKindOfClass:[NSNumber class]] || ![[state objectForKey:@"Manual"] boolValue];
 }
-- (NSDictionary *)currentApp { return Find([self availableApps],[self currentBundleID]); }
+
+// O(1) lookup for the currently bound app — never triggers a full 500-app filesystem scan!
+- (NSDictionary *)currentApp {
+    NSString *bid = [self currentBundleID];
+    if (!bid.length) return nil;
+    NSArray<NSDictionary *> *cached = [self cachedAppsIfPresent];
+    if (cached.count) {
+        NSDictionary *found = Find(cached, bid);
+        if (found) return found;
+    }
+    NSDictionary *state = [self readState];
+    NSString *appPath = NormalizeAppPath(S(state, @"AppPath"));
+    if (appPath.length) {
+        NSMutableArray *one = [NSMutableArray array];
+        NSMutableSet *seen = [NSMutableSet set];
+        [self addApp:appPath to:one seen:seen];
+        if (one.count) return [one objectAtIndex:0];
+    }
+#ifdef __APPLE__
+    @try {
+        dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
+        Class proxyCls = NSClassFromString(@"LSApplicationProxy");
+        SEL sel = NSSelectorFromString(@"applicationProxyForIdentifier:");
+        if (proxyCls && [proxyCls respondsToSelector:sel]) {
+            id proxy = ((id (*)(id, SEL, NSString *))objc_msgSend)(proxyCls, sel, bid);
+            SEL urlSel = NSSelectorFromString(@"bundleURL");
+            if (proxy && [proxy respondsToSelector:urlSel]) {
+                id u = ((id (*)(id, SEL))objc_msgSend)(proxy, urlSel);
+                if ([u isKindOfClass:[NSURL class]] && [(NSURL *)u path].length) {
+                    NSMutableArray *one = [NSMutableArray array];
+                    NSMutableSet *seen = [NSMutableSet set];
+                    [self addApp:[(NSURL *)u path] to:one seen:seen];
+                    if (one.count) return [one objectAtIndex:0];
+                }
+            }
+        }
+    } @catch (NSException *e) { (void)e; }
+#endif
+    NSString *exe = S(state, @"Executable");
+    return @{
+        @"bundleID": bid,
+        @"executable": exe ?: @"",
+        @"displayName": bid,
+        @"path": appPath ?: @"",
+        @"iconPath": @"",
+        @"score": @([CDAppDiscovery scoreForBundleID:bid executable:exe]),
+        @"isSystemApp": @([CDAppDiscovery isSystemAppPath:appPath])
+    };
+}
 
 - (int)lock {
     for(NSString *candidate in @[[self.filterPath stringByDeletingLastPathComponent],

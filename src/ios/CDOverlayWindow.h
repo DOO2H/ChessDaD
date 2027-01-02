@@ -15,6 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)overlayDidTapFloatingButton;
 - (void)overlayDidTapFloatingButton:(BOOL)openingMenu;
 - (void)overlayDidRequestShowHints;
+- (void)overlayDidToggleStandbyMode:(BOOL)active;
 - (void)overlayDidRequestCopyFEN;
 - (void)overlayDidRequestCopyPGN;
 @end
@@ -25,6 +26,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) CGRect boardFrame;
 @property (nonatomic, assign) BOOL reviewMode;
 @property (nonatomic, assign) BOOL hintsActive;
+@property (nonatomic, assign) BOOL standbyMode;
 
 - (instancetype)initWithWindowScene:(nullable UIWindowScene *)scene;
 

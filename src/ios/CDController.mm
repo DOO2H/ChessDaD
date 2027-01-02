@@ -79,7 +79,11 @@ using namespace chessdad;
     std::atomic<bool>                 _lastDiagEnabled;
     std::atomic<bool>                 _loggedDiscoverySkip;
     std::atomic<bool>                 _isReviewMode;
+    std::atomic<bool>                 _standbyMode;
+    std::atomic<bool>                 _waitingForOpponent;
     std::atomic<double>               _manualOrientUntil;
+    NSTimeInterval                    _lastVisionDiagTime;
+    std::string                       _lastVisionDiagReason;
     RGBImage                          _lastOCRImage;
     MoveList                          _cachedOCR;
     NSTimeInterval                    _lastOCRTime;
@@ -352,8 +356,8 @@ struct SafetyNet {
         std::lock_guard<std::mutex> guard(lock);
         if (negatives < 3) { skippedCount = 0; return false; }
         if (eval(covered, missed, lowMem) < 0.38f) {
-            // Periodically allow a probe frame so returning to a board always recovers.
-            if (++skippedCount >= 4) {
+            // Periodically allow a probe frame so returning to a board always recovers rapidly.
+            if (++skippedCount >= 2) {
                 skippedCount = 0;
                 return false;
             }
@@ -414,7 +418,10 @@ static SafetyNet gSafety;
         _lastDiagEnabled.store(false);
         _loggedDiscoverySkip.store(false);
         _isReviewMode.store(false);
+        _standbyMode.store(false);
+        _waitingForOpponent.store(false);
         _manualOrientUntil.store(0.0);
+        _lastVisionDiagTime = 0;
         _modelReader = [[CDModelReader alloc] init];
     }
     return self;
@@ -458,9 +465,12 @@ static SafetyNet gSafety;
         (void)n;
         self->_inBackground.store(false);
         dispatch_async(dispatch_get_main_queue(), ^{
-            if ([CDConfig sharedConfig].enabled && self->_userActivatedCapture.load() && !self->_detached.load()) {
+            if ([CDConfig sharedConfig].enabled && self->_userActivatedCapture.load() &&
+                !self->_standbyMode.load() && !self->_detached.load()) {
                 gSafety.reset();
+                self->_missedBoardFrames.store(0);
                 [self startHeartbeatTimer];
+                [self scheduleDebouncedCapture:0.25];
             }
         });
     }];
@@ -512,27 +522,47 @@ static SafetyNet gSafety;
     BOOL visionOnly = [CDScopeGuard isVisionOnlyHost];
     CDLog(@"CTRL", @"startIfAllowed bundle=%@ enabled=%d visionOnly=%d",
           NSBundle.mainBundle.bundleIdentifier ?: @"nil", cfg.enabled ? 1 : 0, visionOnly ? 1 : 0);
-    // Never load Stockfish 19 + NNUE or start automatic capture timer on app launch.
-    // Attach the floating button safely; capture/analysis starts only when the user taps the floating button once.
+    // Attach the overlay safely, then auto-arm live board watching after a brief launch settle delay
+    // so hints & Stockfish activate automatically when a game starts (never stuck in Standby).
     dispatch_async(dispatch_get_main_queue(), ^{
         [self registerDarwinNotifications];
         if (cfg.enabled) {
             [self attachOverlayWindow];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.90 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (self->_safeMode.load() || self->_detached.load() || self->_standbyMode.load()) return;
+                if (![CDConfig sharedConfig].enabled) return;
+                if (!self->_userActivatedCapture.exchange(true)) {
+                    gSafety.reset();
+                    self->_suspended.store(false);
+                    if (self.overlay) self.overlay.standbyMode = NO;
+                    CDLog(@"CTRL", @"Auto-armed live board watching on launch (visionOnly=%d)",
+                          [CDScopeGuard isVisionOnlyHost] ? 1 : 0);
+                    [self startHeartbeatTimer];
+                    [self scheduleDebouncedCapture:0.20];
+                }
+            });
         }
     });
 }
 
 - (void)initializeEngineAsync {
+    [self initializeEngineAsyncForcing:NO];
+}
+
+- (void)initializeEngineAsyncForcing:(BOOL)forceWarmup {
     CDConfig *cfg = [CDConfig sharedConfig];
-    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load() || _inBackground.load()) {
-        CDLog(@"ENGINE", @"Gated Stockfish init (enabled=%d validBoard=%d suspended=%d)",
-              cfg.enabled ? 1 : 0, _hasValidBoard.load() ? 1 : 0, _suspended.load() ? 1 : 0);
+    if (!cfg.enabled || _suspended.load() || _inBackground.load() || _standbyMode.load() ||
+        (!_hasValidBoard.load() && !forceWarmup)) {
+        CDLog(@"ENGINE", @"Gated Stockfish init (enabled=%d validBoard=%d force=%d suspended=%d standby=%d)",
+              cfg.enabled ? 1 : 0, _hasValidBoard.load() ? 1 : 0, forceWarmup ? 1 : 0,
+              _suspended.load() ? 1 : 0, _standbyMode.load() ? 1 : 0);
         return;
     }
     if (_engineReady.load() || _engineInitInFlight.exchange(true)) return;
     [CDLogger markStageInProgress:@"engine.init" bundleID:NSBundle.mainBundle.bundleIdentifier ?: @"unknown"];
     CDLogBreadcrumb(@"engine.init.begin");
-    CDLog(@"ENGINE", @"Starting lazy Stockfish 19 + NNUE init after board detection");
+    CDLog(@"ENGINE", @"Starting Stockfish 19 + NNUE init (validBoard=%d force=%d)",
+          _hasValidBoard.load() ? 1 : 0, forceWarmup ? 1 : 0);
     [self.engineQueue async:^{
         if (self->_engineReady.load() && self->_engine && self->_engine->isInitialized()) {
             self->_engineInitInFlight.store(false);
@@ -549,7 +579,7 @@ static SafetyNet gSafety;
             CDLog(@"ENGINE", @"Stockfish 19 + NNUE initialized OK (%@)", nnue ?: @"nil");
             self.engineErrorMessage = nil;
             [self.visionQueue async:^{
-                if (self->_hasValidBoard.load() && !self->_suspended.load()) {
+                if (self->_hasValidBoard.load() && !self->_suspended.load() && !self->_standbyMode.load()) {
                     [self triggerAnalysisForCurrentBoard];
                 }
             }];
@@ -600,6 +630,7 @@ static SafetyNet gSafety;
         CDConfig *cfg = [CDConfig sharedConfig];
         self.overlay = [[CDOverlayWindow alloc] initWithWindowScene:scene];
         self.overlay.actionDelegate = self;
+        self.overlay.standbyMode = _standbyMode.load();
         [self.overlay applyConfig:cfg];
         CDLogBreadcrumb(@"overlay.attached");
         CDLog(@"OVERLAY", @"Overlay attached (enabled=%d scene=%p)", cfg.enabled ? 1 : 0, (__bridge void *)scene);
@@ -637,7 +668,7 @@ static SafetyNet gSafety;
                 if (cfg.blunderSensitivity == CDBlunderSensitivityOff) {
                     [self.overlay hideBlunderWarning];
                 }
-                if (self->_userActivatedCapture.load()) {
+                if (self->_userActivatedCapture.load() && !self->_standbyMode.load()) {
                     [self startHeartbeatTimer];
                     if (engineChanged && self->_hasValidBoard.load()) {
                         self->_refreshDisplay.store(true);
@@ -662,8 +693,10 @@ static SafetyNet gSafety;
         (void)t;
         if (![CDConfig sharedConfig].enabled || self->_detached.load() || self->_safeMode.load()) return;
         gSafety.reset();
+        self->_standbyMode.store(false);
         self->_userActivatedCapture.store(true);
         self->_suspended.store(false);
+        if (self.overlay) self.overlay.standbyMode = NO;
         [self startHeartbeatTimer];
         [self overlayDidRequestCalibrate];
     });
@@ -675,10 +708,9 @@ static SafetyNet gSafety;
         return;
     }
     [self.pollTimer invalidate];
-    if (!_userActivatedCapture.load()) return;
-    // Manual mode used to stop the timer. The arrows then stayed on the last
-    // move until the next tap. Blank frames keep the last hints, so polling is safe.
-    NSTimeInterval interval = 0.30;
+    if (!_userActivatedCapture.load() || _standbyMode.load()) return;
+    // Responsive 0.18s cadence so opponent moves are detected immediately after landing.
+    NSTimeInterval interval = 0.18;
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:interval
                                                       target:self
                                                     selector:@selector(performCaptureCycle)
@@ -1085,7 +1117,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
         dispatch_async(dispatch_get_main_queue(), ^{ [self performCaptureCycle]; });
         return;
     }
-    if (!self.started || !_userActivatedCapture.load() || _safeMode.load() || _inBackground.load() || _detached.load()) return;
+    if (!self.started || !_userActivatedCapture.load() || _standbyMode.load() || _safeMode.load() || _inBackground.load() || _detached.load()) return;
     BOOL urgent = _urgentCapture.exchange(false);
     NSTimeInterval now = CACurrentMediaTime();
     if (_visionBusy.load()) {
@@ -1104,8 +1136,9 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
     }
     int stable = _stableReads.load();
     int missedNow = _missedBoardFrames.load();
-    // Responsive polling tuned for A15 / 120 Hz ProMotion; backs off when off-board.
-    NSTimeInterval minGap = (missedNow >= 3) ? 0.85 : ((stable >= 2) ? 0.32 : 0.16);
+    BOOL waitingOpp = _waitingForOpponent.load();
+    // Ultra-responsive polling when waiting for opponent's move or during motion; light backoff when off-board.
+    NSTimeInterval minGap = (missedNow >= 3) ? 0.75 : ((waitingOpp || stable < 2) ? 0.17 : 0.28);
     if (!urgent && _lastCaptureTime > 0 && (now - _lastCaptureTime) < minGap) return;
     _lastCaptureTime = now;
 
@@ -1182,9 +1215,8 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
     BOOL useWeb = (strategy == chessdad::Strategy::WebViewSnapshot);
     BOOL browser = [CDScopeGuard isBrowserHost];
     if (browser) useWeb = YES;
-    // Only switch non-browser vision-only apps to WKWebView capture when a large web sheet is actually shown,
-    // so small embedded ad/help WebViews never hijack capture of a native chess board.
-    if (visionOnly && !browser && [CDWebCapture largeWebSheetIsVisible]) useWeb = YES;
+    // Never let embedded ad/news/store WKWebViews inside native chess apps (e.g. Chess.com)
+    // hijack captureWindowRGB:host. Only fall back to WKWebView on non-browsers if window-snapshot crashed.
     if (strategy == chessdad::Strategy::ManualTap &&
         [CDAppProfile windowSnapshotCrashedForBundleID:guardBid]) useWeb = YES;
 
@@ -1369,18 +1401,23 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
         bool visionThrew=false;
         try {
             result=self->_tracker.process(snap,hint,combined,force);
-            // Multi-theme calibration cache: if the user switched board themes mid-session,
-            // try cached themes before giving up on recognition.
+            // Multi-theme calibration cache: if the user switched board themes or joined mid-game,
+            // try cached themes in both orientations before giving up on recognition.
             if (!force && !result.accepted && result.rect.valid() && !self->_themeCache.empty() &&
-                result.reason == "low-confidence board reading") {
+                result.reason != "piece moving") {
                 for (const auto &cachedCal : self->_themeCache) {
                     if (!cachedCal.calibrated) continue;
-                    auto probe = BoardRecognizer::recognizeBoard(snap, result.rect, cachedCal);
-                    if (AdaptiveVision::reliable(probe)) {
-                        self->_tracker.calibration = cachedCal;
-                        result = self->_tracker.process(snap, result.rect, combined, false);
-                        if (result.accepted) break;
+                    for (int flip = 0; flip < 2; ++flip) {
+                        auto trial = std::make_unique<CalibrationData>(cachedCal);
+                        if (flip == 1) trial->whiteAtBottom = !trial->whiteAtBottom;
+                        auto probe = BoardRecognizer::recognizeBoard(snap, result.rect, *trial);
+                        if (AdaptiveVision::reliable(probe)) {
+                            self->_tracker.calibration = *trial;
+                            result = self->_tracker.process(snap, result.rect, combined, false);
+                            if (result.accepted) break;
+                        }
                     }
+                    if (result.accepted) break;
                 }
             }
             // If user tapped Calibrate mid-game (not at starting position), re-lock board geometry
@@ -1416,9 +1453,27 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
             self->_validRectMisses.store(0);
             self->_stableReads.store(result.changed ? 0 : std::min(8, self->_stableReads.load() + 1));
             [CDAppProfile noteSuccessForBundleID:guardBid];
-        } else if (result.reason != "piece moving") {
-            gSafety.learn(0.f, std::min(1.f, self->_missedBoardFrames.load() / 6.f), 0.f, 0.f);
-            self->_stableReads.store(0);
+        } else {
+            if (result.rect.valid()) {
+                // A real chess board is visible on screen: keep safety open and pre-warm Stockfish early.
+                gSafety.reset();
+                if (!self->_engineReady.load() && !self->_engineInitAttempted.load() && !self->_engineInitInFlight.load()) {
+                    [self initializeEngineAsyncForcing:YES];
+                }
+            } else if (result.reason != "piece moving") {
+                gSafety.learn(0.f, std::min(1.f, self->_missedBoardFrames.load() / 6.f), 0.f, 0.f);
+            }
+            if (result.reason != "piece moving") {
+                self->_stableReads.store(0);
+                NSTimeInterval nowDiag = CACurrentMediaTime();
+                if (nowDiag - self->_lastVisionDiagTime >= 4.0 || result.reason != self->_lastVisionDiagReason) {
+                    self->_lastVisionDiagTime = nowDiag;
+                    self->_lastVisionDiagReason = result.reason;
+                    CDLog(@"VISION", @"Board not ready: reason=%s rect=(%d,%d,%d) cal=%d snap=%dx%d",
+                          result.reason.c_str(), result.rect.x, result.rect.y, result.rect.size,
+                          self->_tracker.calibration.calibrated ? 1 : 0, snap.width, snap.height);
+                }
+            }
         }
 
         if(result.recalibrated)[self saveCalibration];
@@ -1478,6 +1533,11 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
             syncCfg.whiteAtBottom = white;
         } else {
             white = syncCfg.whiteAtBottom;
+        }
+        BOOL showNow = [self shouldShowHintsForBoard:self->_tracker.board config:syncCfg];
+        self->_waitingForOpponent.store(!showNow);
+        if (!self->_engineReady.load() && !self->_engineInitAttempted.load() && !self->_engineInitInFlight.load()) {
+            [self initializeEngineAsyncForcing:NO];
         }
         self->_pendingStages.fetch_add(1);
         [CDLogger markStageInProgress:@"capture.result.dispatch" bundleID:guardBid];
@@ -1583,7 +1643,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
         }
         bool refresh=self->_refreshDisplay.exchange(false);
         BOOL needMissingHints = [self copyLastAnalysis].lines.empty() && !self->_gameOverShown.load() &&
-                                self->_engineReady.load() && [self shouldShowHintsForBoard:self->_tracker.board config:syncCfg];
+                                self->_engineReady.load() && showNow;
         if(result.changed||force||refresh||needMissingHints)[self triggerAnalysisForCurrentBoard];
         CDLogBreadcrumb(@"capture.result.dispatch.done");
         self->_visionBusy.store(false);
@@ -1612,7 +1672,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
 
 - (void)triggerAnalysisForCurrentBoard {
     CDConfig *cfg = [CDConfig sharedConfig];
-    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load() || _inBackground.load()) return;
+    if (!cfg.enabled || !_hasValidBoard.load() || _suspended.load() || _standbyMode.load() || _inBackground.load()) return;
 
     ChessBoard boardSnap;
     std::optional<ChessBoard> oppBefore;
@@ -1650,7 +1710,14 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
     }
     _gameOverShown.store(false);
 
-    if (![self shouldShowHintsForBoard:boardSnap config:cfg]) {
+    // Ensure Stockfish + NNUE is warming up even during the opponent's turn so response is instant when they move!
+    if (!_engineReady.load() && !_engineInitAttempted.load() && !_engineInitInFlight.load()) {
+        [self initializeEngineAsyncForcing:NO];
+    }
+
+    BOOL showHintsNow = [self shouldShowHintsForBoard:boardSnap config:cfg];
+    _waitingForOpponent.store(!showHintsNow);
+    if (!showHintsNow) {
         uint64_t seq = ++_analysisSeq;
         BOOL whiteTurn = (boardSnap.sideToMove == Color::White);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1678,7 +1745,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
 
     if (!_engineReady.load() || !self->_engine || !self->_engine->isInitialized()) {
         if (!_engineInitAttempted.load()) {
-            [self initializeEngineAsync];
+            [self initializeEngineAsyncForcing:NO];
         }
         return;
     }
@@ -2052,6 +2119,10 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
         [self.overlay showStatusToast:ar ? @"ChessDaD غير مرتبط بهذا التطبيق الآن" : @"ChessDaD is not bound to this app now"];
         return;
     }
+    if (_standbyMode.load()) {
+        // User intentionally paused in Standby: allow opening the live menu without auto-resuming until they tap Activate / Show Hints.
+        return;
+    }
     if (_userActivatedCapture.load()) {
         _insistTap.store(false);
         gSafety.reset();
@@ -2068,16 +2139,84 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
     }
     if (!_userActivatedCapture.exchange(true)) {
         gSafety.reset();
+        _standbyMode.store(false);
         CDLogBreadcrumb(@"user.armed.capture");
         CDLog(@"CTRL", @"User tapped floating button — capture armed (visionOnly=%d)",
               [CDScopeGuard isVisionOnlyHost] ? 1 : 0);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.overlay) self.overlay.standbyMode = NO;
             if ([CDConfig sharedConfig].enabled) {
                 [self startHeartbeatTimer];
-                [self scheduleDebouncedCapture:0.20];
+                [self scheduleDebouncedCapture:0.15];
             }
         });
     }
+}
+
+- (void)overlayDidToggleStandbyMode:(BOOL)active {
+    if (_safeMode.load() || _detached.load()) return;
+    CDConfig *cfg = [CDConfig sharedConfig];
+    BOOL ar = (cfg.language == 0);
+    if (!active) {
+        // Enter explicit Standby (paused) mode
+        _standbyMode.store(true);
+        _userActivatedCapture.store(false);
+        _waitingForOpponent.store(false);
+        CDLog(@"CTRL", @"User switched mode to Standby");
+        [self suspendAnalysis];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.pollTimer invalidate];
+            self.pollTimer = nil;
+            if (self.overlay) {
+                self.overlay.standbyMode = YES;
+                self.overlay.hintsActive = NO;
+                [self.overlay clearBoardOverlay];
+                [self.overlay showStatusToast:ar ? @"⏸ وضع الانتظار (Standby) — متوقف مؤقتاً" : @"⏸ Standby Mode — paused"];
+            }
+        });
+        return;
+    }
+
+    // Activate Live Mode immediately & force engine warmup!
+    if (!cfg.enabled) {
+        cfg.enabled = YES;
+        [cfg save];
+        [self.overlay applyConfig:cfg];
+    }
+    gSafety.reset();
+    _standbyMode.store(false);
+    _suspended.store(false);
+    _userActivatedCapture.store(true);
+    _missedBoardFrames.store(0);
+    _validRectMisses.store(0);
+    _coveredFrames.store(0);
+    _gameOverShown.store(false);
+    _stableReads.store(0);
+    _refreshDisplay.store(true);
+    _urgentCapture.store(true);
+    if (_visionBusy.load() && _busySince > 0 && (CACurrentMediaTime() - _busySince) > 1.5) {
+        _webCapturePending.store(false);
+        _visionBusy.store(false);
+        _busySince = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        _lastAnalyzedFEN.clear();
+        _lastAnalyzedEngineKey.clear();
+    }
+    CDLog(@"CTRL", @"User activated Live mode from Standby");
+    if (!_engineReady.load() && !_engineInitInFlight.load()) {
+        _engineInitAttempted.store(false);
+        [self initializeEngineAsyncForcing:YES];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.overlay) [self attachOverlayWindow];
+        self.overlay.hidden = NO;
+        self.overlay.standbyMode = NO;
+        [self startHeartbeatTimer];
+        [self.overlay showStatusToast:ar ? @"🟢 تم التفعيل المباشر — جاري قراءة الرقعة..." : @"🟢 Live Mode active — scanning board..."];
+        [self performCaptureCycle];
+    });
 }
 
 - (void)overlayDidChangeConfig:(CDConfig *)config {
@@ -2093,6 +2232,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
     [CDLogger setVerboseBreadcrumbsEnabled:config.diagnosticsEnabled];
     gSafety.reset();
 
+    _standbyMode.store(false);
     _userActivatedCapture.store(true);
     _suspended.store(false);
     _engineErrorShown.store(false);
@@ -2102,6 +2242,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self.overlay) [self attachOverlayWindow];
+        self.overlay.standbyMode = NO;
         [self startHeartbeatTimer];
         if (!self->_hasValidBoard.load()) {
             [self performCaptureCycle];
@@ -2139,6 +2280,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
         [self.overlay applyConfig:cfg];
     }
     gSafety.reset();
+    _standbyMode.store(false);
     _suspended.store(false);
     _userActivatedCapture.store(true);
     _missedBoardFrames.store(0);
@@ -2148,7 +2290,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
     _stableReads.store(0);
     _refreshDisplay.store(true);
     _urgentCapture.store(true);
-    if (_visionBusy.load() && _busySince > 0 && (CACurrentMediaTime() - _busySince) > 2.0) {
+    if (_visionBusy.load() && _busySince > 0 && (CACurrentMediaTime() - _busySince) > 1.5) {
         _webCapturePending.store(false);
         _visionBusy.store(false);
         _busySince = 0;
@@ -2160,11 +2302,12 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
     }
     if (!_engineReady.load() && !_engineInitInFlight.load()) {
         _engineInitAttempted.store(false);
-        [self initializeEngineAsync];
+        [self initializeEngineAsyncForcing:YES];
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self.overlay) [self attachOverlayWindow];
         self.overlay.hidden = NO;
+        self.overlay.standbyMode = NO;
         [self startHeartbeatTimer];
         [self restoreVisibleHints];
         BOOL ar = (cfg.language == 0);
@@ -2176,6 +2319,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
 - (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom {
     _manualOrientUntil.store(CACurrentMediaTime() + 5.0);
     gSafety.reset();
+    _standbyMode.store(false);
     _suspended.store(false);
     _userActivatedCapture.store(true);
     _missedBoardFrames.store(0);
@@ -2201,6 +2345,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
     }];
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self.overlay) [self attachOverlayWindow];
+        self.overlay.standbyMode = NO;
         self.overlay.hintsActive = NO;
         [self.overlay clearBoardOverlay];
         [self startHeartbeatTimer];
@@ -2210,6 +2355,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
 
 - (void)overlayDidRequestCalibrate {
     gSafety.reset();
+    _standbyMode.store(false);
     _suspended.store(false);
     _userActivatedCapture.store(true);
     _missedBoardFrames.store(0);
@@ -2226,8 +2372,13 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
         _lastAnalyzedFEN.clear();
         _lastAnalyzedEngineKey.clear();
     }
+    if (!_engineReady.load() && !_engineInitInFlight.load()) {
+        _engineInitAttempted.store(false);
+        [self initializeEngineAsyncForcing:YES];
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self.overlay) [self attachOverlayWindow];
+        self.overlay.standbyMode = NO;
         [self startHeartbeatTimer];
         [self performCaptureCycle];
     });
@@ -2235,6 +2386,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
 
 - (void)overlayDidRequestResync {
     gSafety.reset();
+    _standbyMode.store(false);
     _suspended.store(false);
     _userActivatedCapture.store(true);
     _resync.store(true);
@@ -2246,7 +2398,7 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
     _manualOrientUntil.store(0.0);
     _refreshDisplay.store(true);
     _urgentCapture.store(true);
-    if (_visionBusy.load() && _busySince > 0 && (CACurrentMediaTime() - _busySince) > 2.0) {
+    if (_visionBusy.load() && _busySince > 0 && (CACurrentMediaTime() - _busySince) > 1.5) {
         _webCapturePending.store(false);
         _visionBusy.store(false);
         _busySince = 0;
@@ -2263,8 +2415,13 @@ static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationD
         _boardBeforeOpp.reset();
         _lastOppMove.reset();
     }
+    if (!_engineReady.load() && !_engineInitInFlight.load()) {
+        _engineInitAttempted.store(false);
+        [self initializeEngineAsyncForcing:YES];
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self.overlay) [self attachOverlayWindow];
+        self.overlay.standbyMode = NO;
         self.overlay.hintsActive = NO;
         [self.overlay clearBoardOverlay];
         [self startHeartbeatTimer];

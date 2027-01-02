@@ -47,7 +47,7 @@ int changedSquares(const std::array<uint8_t,64>& meanA,const std::array<uint8_t,
     for(int i=0;i<64;++i) {
         int dMean=std::abs((int)meanA[i]-(int)meanB[i]);
         int dContrast=std::abs((int)conA[i]-(int)conB[i]);
-        if(dContrast>=24 || (dContrast>=12 && dMean>=30)) ++n;
+        if(dContrast>=18 || (dContrast>=10 && dMean>=22) || dMean>=34) ++n;
     }
     return n;
 }
@@ -79,29 +79,36 @@ bool orientationLooksInverted(const std::array<Piece,64>& s) {
     }
     return wrong>=8 && right<=2;
 }
-// A highlight flips one or two labels. If the confident squares still match the
-// previous position, restore those labels, or snap onto the one legal move.
-void repairReading(const ChessBoard& prev, RecognitionOutput& rec) {
-    if(!rec.ok || rec.avgConfidence<0.56f) return;
+// A highlight flips one or two labels. If no square is occluded and the confident squares
+// still match the previous position or one unambiguous legal move, repair the highlighted labels.
+// Returns true if an unambiguous legal move was locked.
+bool repairReading(const ChessBoard& prev, RecognitionOutput& rec) {
+    if(!rec.ok || rec.avgConfidence<0.55f) return false;
+    for(int i=0;i<64;++i) {
+        if(rec.squareScores[i]<=0.42f) return false; // Severely occluded square (dialog/cover) — never mask it
+    }
     int same=samePieces(prev.squares, rec.squares);
-    if(same==64 || same<56) return;
+    if(same==64 || same<56) return false;
     auto d=prev.inferMovesFromObservedGrid(rec.squares, 60);
     if(!d.moves.empty() && !d.ambiguous && d.matchedSquares>=61) {
         ChessBoard b=prev;
         for(const auto& m:d.moves) b=b.applyMove(m);
-        if(AdaptiveVision::plausible(b.squares)) rec.squares=b.squares;
-        return;
+        if(AdaptiveVision::plausible(b.squares)) {
+            rec.squares=b.squares;
+            return true;
+        }
+        return false;
     }
     bool confidentDiff=false;
     int conf=0;
     for(int i=0;i<64;++i) {
-        if(rec.squareScores[i]<=0.35f) return; // Severely occluded square (dialog/cover) — never mask it
         bool low=rec.squareScores[i]<0.58f || rec.squareMargins[i]<0.02f;
         if(low) continue;
         ++conf;
         if(rec.squares[i]!=prev.squares[i]) confidentDiff=true;
     }
     if(!confidentDiff && conf>=48) rec.squares=prev.squares;
+    return false;
 }
 uint8_t possibleCastling(const std::array<Piece,64>& s) {
     uint8_t c=CR_None;
@@ -394,10 +401,10 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
         frameMean_=nowMean;
         frameContrast_=nowContrast;
         haveFrame_=true;
-        // A highlight touches one square. A promotion changes one square too, so
-        // that case still has to be read. Only an unchanged board can skip recognition.
+        // A move + cleared previous highlight touches up to 4 squares (and castling touches 4 squares).
+        // Only defer as animating when 5+ squares changed abruptly mid-frame (page transition / heavy drag).
         bool stable = moved==0;
-        bool animating = moved>=2 && sinceFrame>2;
+        bool animating = moved>=5 && sinceFrame>4;
         if(animating) {
             // Not a settled position. Keep the arrows and keep polling quickly.
             out.accepted=false;
@@ -440,13 +447,18 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
         }
     }
 
-    if(tracked_ && rec.ok && rec.lowConfidenceCount<=3) repairReading(board, rec);
+    bool repairedLegalMove=false;
+    if(tracked_ && rec.ok && rec.lowConfidenceCount<=5) {
+        repairedLegalMove=repairReading(board, rec);
+    }
     bool visual=AdaptiveVision::reliable(rec);
-    if(!visual && tracked_ && rec.ok && rec.lowConfidenceCount<=3 && rec.avgConfidence>=0.60f && AdaptiveVision::plausible(rec.squares)
-       && samePieces(board.squares, rec.squares)>=62) {
+    if(!visual && tracked_ && rec.ok && rec.lowConfidenceCount<=5 && rec.avgConfidence>=0.58f &&
+       AdaptiveVision::plausible(rec.squares)) {
         bool occluded=false;
-        for(int i=0;i<64;++i) if(rec.squareScores[i]<=0.35f){occluded=true;break;}
-        if(!occluded) visual=true;
+        for(int i=0;i<64;++i) if(rec.squareScores[i]<=0.42f){occluded=true;break;}
+        if(!occluded && (repairedLegalMove || samePieces(board.squares, rec.squares)>=62)) {
+            visual=true;
+        }
     }
     bool start=false, white=calibration.whiteAtBottom;
     bool flippedForStart=false;

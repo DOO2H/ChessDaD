@@ -30,9 +30,13 @@
 + (NSString *)sandboxStatusDescription;
 
 - (NSArray<NSDictionary *> *)availableApps;
+- (NSArray<NSDictionary *> *)availableAppsForceRefresh:(BOOL)forceRefresh;
+- (void)invalidateAppsCache;
+- (BOOL)hasCachedApps;
 - (NSArray<NSString *> *)allAppBundlePaths;
 - (NSArray<NSDictionary *> *)appInventory;
 - (NSString *)discoveredAppsReport;
+- (NSString *)cachedAppsSummaryReport;
 + (NSString *)hiddenReasonForAppAtPath:(NSString *)appPath info:(NSDictionary *)info;
 - (NSArray<NSString *> *)allStatePaths;
 - (NSDictionary *)readState;

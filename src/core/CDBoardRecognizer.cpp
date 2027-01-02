@@ -559,8 +559,9 @@ BoardRect BoardRecognizer::detectBoardRect(const RGBImage& img) {
     return best;
 }
 
-SquarePatch BoardRecognizer::extractSquarePatch(const RGBImage& img, const BoardRect& rect,
-                                                int file, int rank, bool whiteAtBottom) {
+static SquarePatch extractSquarePatchOffset(const RGBImage& img, const BoardRect& rect,
+                                            int file, int rank, bool whiteAtBottom,
+                                            float offsetX, float offsetY) {
     SquarePatch patch;
     if (!img.valid() || !rect.valid()) return patch;
 
@@ -570,8 +571,8 @@ SquarePatch BoardRecognizer::extractSquarePatch(const RGBImage& img, const Board
     float sqSz = rect.size / 8.0f;
     // Inner 76% of square avoids borders & rank/file corner labels
     float margin = 0.12f * sqSz;
-    float x0 = rect.x + col * sqSz + margin;
-    float y0 = rect.y + row * sqSz + margin;
+    float x0 = rect.x + col * sqSz + margin + offsetX;
+    float y0 = rect.y + row * sqSz + margin + offsetY;
     float span = sqSz - 2.0f * margin;
 
     constexpr int D = SquarePatch::kDim;
@@ -589,6 +590,11 @@ SquarePatch BoardRecognizer::extractSquarePatch(const RGBImage& img, const Board
     }
     computePatchFeatures(patch);
     return patch;
+}
+
+SquarePatch BoardRecognizer::extractSquarePatch(const RGBImage& img, const BoardRect& rect,
+                                                int file, int rank, bool whiteAtBottom) {
+    return extractSquarePatchOffset(img, rect, file, rank, whiteAtBottom, 0.0f, 0.0f);
 }
 
 CalibrationData BoardRecognizer::calibrateFromStartPosition(const RGBImage& img, const BoardRect& rect, bool whiteAtBottom) {
@@ -668,10 +674,16 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
 
     float confSum = 0.0f;
     uint64_t calKey = 1469598103934665603ull;
-    calKey ^= (uint64_t)cal.whiteAtBottom << 1;
-    if (cal.hasTemplate[1][0]) {
-        calKey ^= (uint64_t)(cal.templates[1][0].gradEnergy * 1000000.f);
-        calKey ^= (uint64_t)(cal.templates[1][0].rgb[0] * 1000000.f) << 21;
+    calKey = (calKey ^ (uint64_t)cal.whiteAtBottom) * 1099511628211ull;
+    for (int pi = 0; pi < 13; ++pi) {
+        for (int sc = 0; sc < 2; ++sc) {
+            if (!cal.hasTemplate[pi][sc]) continue;
+            const auto& tp = cal.templates[pi][sc];
+            calKey = (calKey ^ (uint64_t)(tp.gradEnergy * 1000000.f)) * 1099511628211ull;
+            calKey = (calKey ^ (uint64_t)(tp.meanLuma * 1000000.f)) * 1099511628211ull;
+            calKey = (calKey ^ (uint64_t)(tp.rgb[0] * 1000000.f)) * 1099511628211ull;
+            calKey = (calKey ^ (uint64_t)(tp.rgb[600] * 1000000.f)) * 1099511628211ull;
+        }
     }
     struct NetCache {
         uint64_t key = 0;
@@ -682,6 +694,7 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
         SquarePatch obs;
         SquarePatch adjusted;
         SquarePatch normalized;
+        SquarePatch shifted;
     };
     thread_local std::unique_ptr<NetCache> cachePtr;
     if (!cachePtr) cachePtr = std::make_unique<NetCache>();
@@ -743,6 +756,35 @@ RecognitionOutput BoardRecognizer::recognizeBoard(const RGBImage& img, const Boa
             };
             PatchRGB unused{};
             classify(obs,false,unused,&obsShape,&obsInk);
+
+            // Micro-alignment recovery: a 1-2px board rect shift between calibration and a flipped
+            // game or restart can drop occupied-square ZNCC scores; probe small sub-2px offsets only
+            // on uncertain occupied squares (zero cost on aligned frames, never masks occluded squares).
+            if (bestPiece != 0 && bestScore > 0.45f && (bestScore < 0.86f || bestScore - secondScore < 0.045f)) {
+                float step = std::clamp(rect.size / 260.0f, 1.2f, 2.5f);
+                const float offsets[8][2] = {
+                    {0.f, -step}, {0.f, step}, {-step, 0.f}, {step, 0.f},
+                    {-step, -step}, {step, -step}, {-step, step}, {step, step}
+                };
+                float baseBest = bestScore;
+                float origBest = bestScore, origSecond = secondScore;
+                int origPiece = bestPiece;
+                for (const auto& off : offsets) {
+                    cache.shifted = extractSquarePatchOffset(img, rect, f, r, cal.whiteAtBottom, off[0], off[1]);
+                    ShapeF sShape = shapeOf(cache.shifted);
+                    PatchRGB sInk = pieceInkOf(cache.shifted);
+                    classify(cache.shifted, false, unused, &sShape, &sInk);
+                    if (bestPiece != 0 && bestScore > origBest && bestScore > baseBest + 0.015f) {
+                        origBest = bestScore;
+                        origSecond = secondScore;
+                        origPiece = bestPiece;
+                        if (origBest >= 0.94f && origBest - origSecond >= 0.06f) break;
+                    }
+                }
+                bestScore = origBest;
+                secondScore = origSecond;
+                bestPiece = origPiece;
+            }
 
             if(bestScore<.88f || bestScore-secondScore<.04f) {
                 PatchRGB observedBg=patchBorderColour(obs);

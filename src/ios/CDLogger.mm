@@ -534,7 +534,7 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
 
 + (NSString *)buildDiagnosticReportWithJailbreakRoot:(NSString *)jbRoot {
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"=== ChessDaD v1.0.37 Diagnostic Report (%@) ===\n", CDTimestampNow()];
+    [out appendFormat:@"=== ChessDaD v1.0.38 Diagnostic Report (%@) ===\n", CDTimestampNow()];
     [out appendFormat:@"UID=%u EUID=%u Process=%@\n\n", (unsigned)getuid(), (unsigned)geteuid(), CDProcessLabel()];
 
     // 1. Filter plist
@@ -597,7 +597,7 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
         [out appendFormat:@"--- Adaptive Strategy ---\n(error: %@)\n\n", e];
     }
 
-    // 3c. Discovered apps inventory (every app found, with hidden reason)
+    // 3c. Discovered apps summary (uses one-time cache — never rescans 500+ apps on log export)
     @try {
 #ifdef __APPLE__
         CDAppDiscovery *disc = [CDAppDiscovery systemDiscoveryWithJailbreakRoot:jbRoot];
@@ -608,7 +608,7 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
             : [[jbForApps stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"root"];
         CDAppDiscovery *disc = [CDAppDiscovery discoveryWithJailbreakRoot:jbForApps applicationRoot:appRoot];
 #endif
-        NSString *inv = [disc discoveredAppsReport];
+        NSString *inv = [disc cachedAppsSummaryReport];
         if (inv.length) [out appendFormat:@"%@\n", inv];
     } @catch (NSException *e) {
         [out appendFormat:@"--- Discovered Apps ---\n(error: %@)\n\n", e];

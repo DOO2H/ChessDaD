@@ -429,8 +429,10 @@ BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
             for(int j=0;j<8;++j) {
                 float t=(j+0.16f)*s;
                 float weight=(k==0||k==8)?0.65f:1.f;
-                if(x>1&&x+1<W) sum+=weight*std::min(.5f,dist(px(im,x-2,r.y+t),px(im,x+1,r.y+t)));
-                if(y>1&&y+1<H) sum+=weight*std::min(.5f,dist(px(im,r.x+t,y-2),px(im,r.x+t,y+1)));
+                if(x>1&&x+1<W) sum+=weight*(0.70f*std::min(.5f,dist(px(im,x-2,r.y+t),px(im,x+1,r.y+t)))
+                                          + 0.30f*std::min(.5f,dist(px(im,x-1,r.y+t),px(im,x,r.y+t))));
+                if(y>1&&y+1<H) sum+=weight*(0.70f*std::min(.5f,dist(px(im,r.x+t,y-2),px(im,r.x+t,y+1)))
+                                          + 0.30f*std::min(.5f,dist(px(im,r.x+t,y-1),px(im,r.x+t,y))));
             }
             if(k==0||k==8) {
                 // A board flush with the screen is a plausible outer boundary.
@@ -574,7 +576,7 @@ bool AdaptiveVision::plausible(const std::array<Piece,64>& b) {
 bool AdaptiveVision::reliable(const RecognitionOutput& o) {
     if(!o.ok || !plausible(o.squares) || o.avgConfidence<0.64f) return false;
     for (int i = 0; i < 64; ++i) {
-        if (o.squareScores[i] <= 0.35f) return false;
+        if (o.squareScores[i] <= 0.40f) return false;
     }
     // A last-move highlight makes one or two squares uncertain. The position is still known.
     return o.lowConfidenceCount<=3;

@@ -622,6 +622,7 @@ using namespace chessdad;
 // Live menu controls
 @property (nonatomic, strong) UISwitch *enableSwitch;
 @property (nonatomic, strong) UILabel *menuStatusLabel;
+@property (nonatomic, strong) UIButton *standbyToggleButton;
 @property (nonatomic, strong) UIButton *showHintsButton;
 @property (nonatomic, strong) UIButton *fenCopyButton;
 @property (nonatomic, strong) UIButton *pgnCopyButton;
@@ -779,14 +780,18 @@ using namespace chessdad;
 
 - (void)updateFloatingStatusDot {
     if (!self.floatingStatusDot) return;
-    if (self.reviewMode) {
+    if (self.standbyMode) {
+        self.floatingStatusDot.backgroundColor = [UIColor colorWithWhite:0.55 alpha:0.92];
+    } else if (self.reviewMode) {
         self.floatingStatusDot.backgroundColor = [UIColor colorWithRed:0.98 green:0.74 blue:0.18 alpha:1.0];
     } else if (self.hintsActive) {
         self.floatingStatusDot.backgroundColor = [UIColor colorWithRed:0.18 green:0.92 blue:0.52 alpha:1.0];
     } else {
-        self.floatingStatusDot.backgroundColor = [UIColor colorWithWhite:0.58 alpha:0.9];
+        // Active & watching for board / opponent move (not stuck in Standby)
+        self.floatingStatusDot.backgroundColor = [UIColor colorWithRed:0.18 green:0.80 blue:0.96 alpha:1.0];
     }
     [self updateMenuStatusLabel];
+    [self updateStandbyToggleButton];
 }
 
 - (void)setReviewMode:(BOOL)reviewMode {
@@ -799,6 +804,12 @@ using namespace chessdad;
 - (void)setHintsActive:(BOOL)hintsActive {
     if (_hintsActive == hintsActive) return;
     _hintsActive = hintsActive;
+    [self updateFloatingStatusDot];
+}
+
+- (void)setStandbyMode:(BOOL)standbyMode {
+    if (_standbyMode == standbyMode) return;
+    _standbyMode = standbyMode;
     [self updateFloatingStatusDot];
 }
 
@@ -1024,6 +1035,20 @@ using namespace chessdad;
     self.menuStatusLabel.minimumScaleFactor = 0.80;
     [cv addSubview:self.menuStatusLabel];
     y += 22.0;
+
+    // Explicit Standby <-> Live Active mode toggle button
+    UIButton *standbyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    standbyBtn.frame = CGRectMake(16, y, cardW - 32, 34);
+    standbyBtn.layer.cornerRadius = 11.0;
+    standbyBtn.layer.borderWidth = 1.2;
+    standbyBtn.titleLabel.font = [UIFont systemFontOfSize:12.8 weight:UIFontWeightBold];
+    standbyBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    standbyBtn.titleLabel.minimumScaleFactor = 0.80;
+    [standbyBtn addTarget:self action:@selector(onStandbyToggleTap) forControlEvents:UIControlEventTouchUpInside];
+    [cv addSubview:standbyBtn];
+    self.standbyToggleButton = standbyBtn;
+    [self updateStandbyToggleButton];
+    y += 38.0;
 
     // Prominent Show / Refresh Hints button + Quick Copy FEN / PGN pills
     UIButton *showBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -1270,16 +1295,39 @@ using namespace chessdad;
     self.menuScrollView.contentSize = CGSizeMake(cardW, self.menuContentHeight);
 }
 
+- (void)updateStandbyToggleButton {
+    if (!self.standbyToggleButton) return;
+    CDConfig *cfg = self.currentConfig ?: [CDConfig sharedConfig];
+    BOOL ar = (!cfg || cfg.language == 0);
+    if (self.standbyMode) {
+        [self.standbyToggleButton setTitle:ar ? @"▶ تفعيل فوري (خروج من Standby)" : @"▶ Activate Live (Exit Standby)"
+                                  forState:UIControlStateNormal];
+        [self.standbyToggleButton setTitleColor:[UIColor colorWithRed:0.04 green:0.07 blue:0.10 alpha:1.0]
+                                       forState:UIControlStateNormal];
+        self.standbyToggleButton.backgroundColor = [UIColor colorWithRed:0.98 green:0.74 blue:0.18 alpha:0.95];
+        self.standbyToggleButton.layer.borderColor = [UIColor colorWithRed:1.0 green:0.86 blue:0.42 alpha:0.95].CGColor;
+    } else {
+        [self.standbyToggleButton setTitle:ar ? @"⏸ الوضع نشط — تحويل للانتظار (Standby)" : @"⏸ Active Mode — Switch to Standby"
+                                  forState:UIControlStateNormal];
+        [self.standbyToggleButton setTitleColor:[UIColor whiteColor]
+                                       forState:UIControlStateNormal];
+        self.standbyToggleButton.backgroundColor = [UIColor colorWithRed:0.12 green:0.56 blue:0.38 alpha:0.36];
+        self.standbyToggleButton.layer.borderColor = [UIColor colorWithRed:0.20 green:0.90 blue:0.56 alpha:0.78].CGColor;
+    }
+}
+
 - (void)updateMenuStatusLabel {
     if (!self.menuStatusLabel) return;
     CDConfig *cfg = self.currentConfig ?: [CDConfig sharedConfig];
     BOOL ar = (!cfg || cfg.language == 0);
     BOOL wab = (!cfg || cfg.whiteAtBottom);
-    NSString *modeStr = self.reviewMode
-        ? (ar ? @"↺ مراجعة" : @"↺ Review")
-        : (self.hintsActive
-            ? (ar ? @"● مباشر" : @"● Live")
-            : (ar ? @"○ انتظار" : @"○ Standby"));
+    NSString *modeStr = self.standbyMode
+        ? (ar ? @"⏸ انتظار (Standby)" : @"⏸ Standby")
+        : (self.reviewMode
+            ? (ar ? @"↺ مراجعة" : @"↺ Review")
+            : (self.hintsActive
+                ? (ar ? @"● مباشر" : @"● Live")
+                : (ar ? @"◉ نشط (يراقب الرقعة)" : @"◉ Active (Watching)")));
     NSString *sideStr = wab
         ? (ar ? @"جهتي: أبيض ♔" : @"Side: White ♔")
         : (ar ? @"جهتي: أسود ♚" : @"Side: Black ♚");
@@ -1293,12 +1341,14 @@ using namespace chessdad;
     self.menuStatusLabel.text = [NSString stringWithFormat:@"%@  •  %@%@", modeStr, sideStr, thStr];
     if (th >= NSProcessInfoThermalStateSerious) {
         self.menuStatusLabel.textColor = [UIColor colorWithRed:1.0 green:0.46 blue:0.24 alpha:1.0];
+    } else if (self.standbyMode) {
+        self.menuStatusLabel.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
     } else if (self.reviewMode) {
         self.menuStatusLabel.textColor = [UIColor colorWithRed:0.98 green:0.76 blue:0.22 alpha:1.0];
     } else if (self.hintsActive) {
         self.menuStatusLabel.textColor = [UIColor colorWithRed:0.22 green:0.94 blue:0.62 alpha:1.0];
     } else {
-        self.menuStatusLabel.textColor = [UIColor colorWithWhite:0.76 alpha:1.0];
+        self.menuStatusLabel.textColor = [UIColor colorWithRed:0.26 green:0.84 blue:0.98 alpha:1.0];
     }
 }
 
@@ -1402,6 +1452,7 @@ using namespace chessdad;
     [self.calibrateButton setTitle:ar ? @"معايرة" : @"Calibrate" forState:UIControlStateNormal];
     [self.resyncButton setTitle:ar ? @"مزامنة" : @"Re-sync" forState:UIControlStateNormal];
     [self updateMenuStatusLabel];
+    [self updateStandbyToggleButton];
 }
 
 - (void)syncMenuFromConfig:(CDConfig *)cfg {
@@ -1435,6 +1486,7 @@ using namespace chessdad;
         self.hangingSwitch.on = cfg.showHangingPieces;
         self.evalBarSwitch.on = cfg.showEvalBar;
         [self updateMenuStatusLabel];
+        [self updateStandbyToggleButton];
     } @catch (NSException *e) {
         NSLog(@"[ChessDaD] syncMenuFromConfig exception guarded: %@", e);
     }
@@ -1576,10 +1628,28 @@ using namespace chessdad;
     }
 }
 
+- (void)onStandbyToggleTap {
+    @try {
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [gen impactOccurred];
+        BOOL activate = self.standbyMode;
+        self.standbyMode = !activate;
+        if (activate) {
+            [self toggleMenu:nil];
+        }
+        if ([self.actionDelegate respondsToSelector:@selector(overlayDidToggleStandbyMode:)]) {
+            [self.actionDelegate overlayDidToggleStandbyMode:activate];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] onStandbyToggleTap exception guarded: %@", e);
+    }
+}
+
 - (void)onShowHintsTap {
     @try {
         UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [gen impactOccurred];
+        self.standbyMode = NO;
         [self toggleMenu:nil];
         if ([self.actionDelegate respondsToSelector:@selector(overlayDidRequestShowHints)]) {
             [self.actionDelegate overlayDidRequestShowHints];
@@ -1719,6 +1789,8 @@ using namespace chessdad;
 
         [self localizeMenuForLanguage:config.language];
         [self updateMenuStatusLabel];
+        [self updateStandbyToggleButton];
+        [self updateFloatingStatusDot];
         BOOL ar = (config.language == 0);
         NSTextAlignment align = ar ? NSTextAlignmentRight : NSTextAlignmentLeft;
         UISemanticContentAttribute sem = ar ? UISemanticContentAttributeForceRightToLeft : UISemanticContentAttributeForceLeftToRight;

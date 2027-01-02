@@ -38,12 +38,32 @@ struct MoveExplanation {
     std::string              headlineEn;
     std::vector<std::string> reasonsAr;
     std::vector<std::string> reasonsEn;
+    std::string              openingAr;
+    std::string              openingEn;
     std::string              opponentThreatAr;
     std::string              opponentThreatEn;
     std::string              whyNotSecondAr;
     std::string              whyNotSecondEn;
 
     std::string formatSummary(Language lang) const;
+};
+
+enum class MoveQuality : uint8_t {
+    None       = 0,
+    Best       = 1, // ★ exact best or <= 10 cp loss
+    Great      = 2, // ! <= 35 cp loss
+    Inaccuracy = 3, // ?!
+    Mistake    = 4, // ?
+    Blunder    = 5  // ??
+};
+
+struct MoveQualityBadge {
+    MoveQuality quality = MoveQuality::None;
+    int         toSquare = -1;
+    int         cpLoss = 0;
+    std::string symbol;   // "★", "!", "?!", "?", "??"
+    std::string labelAr;
+    std::string labelEn;
 };
 
 enum class BlunderSeverity : uint8_t {
@@ -92,6 +112,12 @@ public:
                                           const PVLine& bestLine,
                                           const PVLine& candidateLine,
                                           const BlunderThresholds& thresholds = BlunderThresholds{});
+
+    // Classify a played move into a chess-broadcast quality badge (★ / ! / ?! / ? / ??)
+    static MoveQualityBadge classifyMoveQuality(const Move& playedMove,
+                                                const PVLine& bestLine,
+                                                const PVLine& playedLine,
+                                                const BlunderThresholds& thresholds = BlunderThresholds{});
 
     // Helper: piece name in Arabic / English
     static std::string pieceName(PieceType pt, Language lang);

@@ -1,4 +1,5 @@
 #include "CDExplainer.hpp"
+#include "CDOpeningBook.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -377,6 +378,14 @@ MoveExplanation MoveExplainer::explainMove(const ChessBoard& boardBefore,
     exp.headlineAr = "أفضل نقلة: " + exp.moveSAN + " — " + exp.reasonsAr[0];
     exp.headlineEn = "Best move: " + exp.moveSAN + " — " + exp.reasonsEn[0];
 
+    // Opening Book lookup (0ms ECO recognition)
+    if (auto op = OpeningBook::lookup(boardBefore.toFEN())) {
+        if (std::string(op->eco) != "A00") {
+            exp.openingAr = std::string(op->nameAr) + " (" + op->eco + ")";
+            exp.openingEn = std::string(op->nameEn) + " (" + op->eco + ")";
+        }
+    }
+
     // MultiPV comparison ("why not move 2")
     if (analysis.lines.size() >= 2 && !analysis.lines[1].bestMove().empty()) {
         int cp1 = analysis.lines[0].normalizedCp();
@@ -397,6 +406,7 @@ MoveExplanation MoveExplainer::explainMove(const ChessBoard& boardBefore,
 std::string MoveExplanation::formatSummary(Language lang) const {
     std::ostringstream oss;
     if (lang == Language::Arabic) {
+        if (!openingAr.empty()) oss << "📖 " << openingAr << "\n";
         if (!opponentThreatAr.empty()) oss << "• " << opponentThreatAr << "\n";
         oss << "★ " << headlineAr;
         for (size_t i = 1; i < reasonsAr.size() && i < 3; ++i) {
@@ -404,6 +414,7 @@ std::string MoveExplanation::formatSummary(Language lang) const {
         }
         if (!whyNotSecondAr.empty()) oss << "\n↳ " << whyNotSecondAr;
     } else {
+        if (!openingEn.empty()) oss << "📖 " << openingEn << "\n";
         if (!opponentThreatEn.empty()) oss << "• " << opponentThreatEn << "\n";
         oss << "★ " << headlineEn;
         for (size_t i = 1; i < reasonsEn.size() && i < 3; ++i) {
@@ -483,6 +494,46 @@ BlunderWarning MoveExplainer::classifyBlunder(const ChessBoard& boardBefore,
     w.reasonAr = labelAr + ": " + specificAr + " (الأفضل: " + bestLine.bestMove() + ").";
     w.reasonEn = labelEn + ": " + specificEn + " (Best: " + bestLine.bestMove() + ").";
     return w;
+}
+
+MoveQualityBadge MoveExplainer::classifyMoveQuality(const Move& playedMove,
+                                                    const PVLine& bestLine,
+                                                    const PVLine& playedLine,
+                                                    const BlunderThresholds& thresholds) {
+    MoveQualityBadge b;
+    b.toSquare = playedMove.to;
+    int bestCp = bestLine.normalizedCp();
+    int candCp = playedLine.normalizedCp();
+    int loss = std::max(0, bestCp - candCp);
+    b.cpLoss = loss;
+
+    if (playedMove.toUCI() == bestLine.bestMove() || loss <= 10) {
+        b.quality = MoveQuality::Best;
+        b.symbol  = "★";
+        b.labelAr = "أفضل نقلة";
+        b.labelEn = "Best";
+    } else if ((playedLine.isMate && playedLine.mateIn < 0) || loss >= thresholds.blunderCp) {
+        b.quality = MoveQuality::Blunder;
+        b.symbol  = "??";
+        b.labelAr = "خطأ فادح";
+        b.labelEn = "Blunder";
+    } else if (loss >= thresholds.mistakeCp) {
+        b.quality = MoveQuality::Mistake;
+        b.symbol  = "?";
+        b.labelAr = "خطأ";
+        b.labelEn = "Mistake";
+    } else if (loss >= thresholds.inaccuracyCp) {
+        b.quality = MoveQuality::Inaccuracy;
+        b.symbol  = "?!";
+        b.labelAr = "غير دقيقة";
+        b.labelEn = "Inaccuracy";
+    } else {
+        b.quality = MoveQuality::Great;
+        b.symbol  = "!";
+        b.labelAr = "نقلة ممتازة";
+        b.labelEn = "Great";
+    }
+    return b;
 }
 
 } // namespace chessdad

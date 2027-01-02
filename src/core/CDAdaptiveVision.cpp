@@ -317,7 +317,8 @@ BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
             return hint;
         }
         if(q<0.30f && col<0.40f) gBoardNet.learn(im, hint, 0.f);
-        return result;
+        // Do NOT return empty here: if the board shifted vertically (e.g. move strip/banner/Game 2),
+        // fall through to the full multi-scale detector so the new board bounds are found immediately.
     }
     float scale=std::max(1.f,std::min(W,H)/160.f);
     int w=std::max(1,(int)std::floor(W/scale)),h=std::max(1,(int)std::floor(H/scale));
@@ -510,13 +511,33 @@ BoardRect AdaptiveVision::detect(const RGBImage& im,BoardRect hint) {
         }
         float combined=0.60f*col+0.40f*q+0.10f*(float)r.size/std::min(W,H)+0.12f*std::max(0.f,cur);
         if(col>=0.70f && q>=0.50f && combined>bestFinal){bestFinal=combined;result=r;}
-        if(++processed>=5) break;
+        if(++processed>=8) break;
     }
     if(hint.valid()) {
-        float col=twoColorFit(im,hint);
-        float q=boardScore(im,hint);
-        float combined=0.60f*col+0.40f*q+0.10f*(float)hint.size/std::min(W,H)+0.12f*std::max(0.f,full(hint));
-        if(col>=0.70f && q>=0.50f && combined>bestFinal) result=hint;
+        // Also try refining directly from the previous locked rect (handles 5-40px vertical shifts cleanly).
+        BoardRect hr=hint;
+        float hcur=full(hr);
+        int hrad=std::max(12,(int)std::ceil(10.f*scale));
+        for(int iter=0;iter<3;++iter) {
+            bool changed=false;
+            for(int axis=0;axis<3;++axis) {
+                BoardRect bestR=hr;
+                int rad=(axis==1)?hrad:std::max(8,(int)std::ceil(4.f*scale));
+                for(int d=-rad;d<=rad;++d) {
+                    if(!d) continue;
+                    BoardRect q=hr;
+                    if(axis==0)q.x+=d; else if(axis==1)q.y+=d; else q.size+=d;
+                    float v=full(q);
+                    if(v>hcur+1e-6f){hcur=v;bestR=q;}
+                }
+                if(bestR.x!=hr.x||bestR.y!=hr.y||bestR.size!=hr.size){hr=bestR;changed=true;}
+            }
+            if(!changed) break;
+        }
+        float col=twoColorFit(im,hr);
+        float q=boardScore(im,hr);
+        float combined=0.60f*col+0.40f*q+0.10f*(float)hr.size/std::min(W,H)+0.12f*std::max(0.f,hcur);
+        if(col>=0.70f && q>=0.50f && combined>bestFinal) result=hr;
     }
     return result;
 }
@@ -552,6 +573,9 @@ bool AdaptiveVision::plausible(const std::array<Piece,64>& b) {
 
 bool AdaptiveVision::reliable(const RecognitionOutput& o) {
     if(!o.ok || !plausible(o.squares) || o.avgConfidence<0.64f) return false;
+    for (int i = 0; i < 64; ++i) {
+        if (o.squareScores[i] <= 0.35f) return false;
+    }
     // A last-move highlight makes one or two squares uncertain. The position is still known.
     return o.lowConfidenceCount<=3;
 }

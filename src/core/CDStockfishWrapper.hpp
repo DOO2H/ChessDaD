@@ -52,6 +52,12 @@ public:
                                                 const std::string& candidateUCI,
                                                 int moveTimeMs = 180);
 
+    // Fast single-PV opponent threat probe (null-move FEN, non-blocking relative to main hints)
+    std::optional<PVLine> findBestThreatMove(const std::string& nullMoveFen, int moveTimeMs = 140);
+
+    // Quiet transposition-table (Hash) warmup during opponent's turn
+    void ponderWarmup(const std::string& fen, int moveTimeMs = 420);
+
     // Stop any running search immediately
     void stop();
 

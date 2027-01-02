@@ -78,12 +78,16 @@ using namespace chessdad;
     std::atomic<bool>                 _diagMarkerKnownClean;
     std::atomic<bool>                 _lastDiagEnabled;
     std::atomic<bool>                 _loggedDiscoverySkip;
+    std::atomic<bool>                 _isReviewMode;
+    std::atomic<double>               _manualOrientUntil;
     RGBImage                          _lastOCRImage;
     MoveList                          _cachedOCR;
     NSTimeInterval                    _lastOCRTime;
     NSString                         *_lastEngineConfigKey;
     std::string                       _lastAnalyzedFEN;
     std::string                       _lastAnalyzedEngineKey;
+    std::vector<std::string>          _gameMovesSAN;
+    std::vector<CalibrationData>      _themeCache;
     BOOL                              _darwinRegistered;
     BOOL                              _lifecycleRegistered;
 }
@@ -374,8 +378,8 @@ static SafetyNet gSafety;
 
 - (instancetype)init {
     if ((self = [super init])) {
-        _visionQueue = [[CDWorkThread alloc] initWithName:@"com.doo2h.chessdad.vision" stackSize:8 * 1024 * 1024];
-        _engineQueue = [[CDWorkThread alloc] initWithName:@"com.doo2h.chessdad.engine" stackSize:8 * 1024 * 1024];
+        _visionQueue = [[CDWorkThread alloc] initWithName:@"com.doo2h.chessdad.vision" stackSize:8 * 1024 * 1024 qos:CDWorkQoSBalanced];
+        _engineQueue = [[CDWorkThread alloc] initWithName:@"com.doo2h.chessdad.engine" stackSize:8 * 1024 * 1024 qos:CDWorkQoSPerformance];
         // Lazy wrapper: spawns no Stockfish threads and reads no NNUE until initialize() is called.
         // Creating it once here prevents unique_ptr data races between visionQueue and engineQueue.
         _engine = std::make_unique<StockfishWrapper>();
@@ -409,6 +413,8 @@ static SafetyNet gSafety;
         _diagMarkerKnownClean.store(false);
         _lastDiagEnabled.store(false);
         _loggedDiscoverySkip.store(false);
+        _isReviewMode.store(false);
+        _manualOrientUntil.store(0.0);
         _modelReader = [[CDModelReader alloc] init];
     }
     return self;
@@ -680,7 +686,20 @@ static SafetyNet gSafety;
                                                      repeats:YES];
 }
 
-#pragma mark - Calibration Persistence
+#pragma mark - Calibration Persistence & Multi-Theme Cache
+
+static float CDCalibrationThemeDist(const CalibrationData &a, const CalibrationData &b) {
+    if (!a.calibrated || !b.calibrated) return 1.f;
+    float sum = 0.f;
+    for (int sc = 0; sc < 2; ++sc) {
+        const auto &pa = a.templates[0][sc];
+        const auto &pb = b.templates[0][sc];
+        for (int k = 0; k < 12; ++k) {
+            sum += std::fabs(pa.rgb[k] - pb.rgb[k]);
+        }
+    }
+    return sum / 24.f;
+}
 
 - (void)loadCalibration {
     NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"default";
@@ -693,6 +712,21 @@ static SafetyNet gSafety;
     if (blob.length > 0) {
         _tracker.calibration.deserialize(blob.UTF8String);
     }
+    // Load multi-theme cache (up to 6 themes) so switching board colors never requires recalibration.
+    NSString *cachePath = [path stringByAppendingString:@".themes"];
+    NSString *cacheText = [NSString stringWithContentsOfFile:cachePath encoding:NSUTF8StringEncoding error:nil];
+    _themeCache.clear();
+    if (cacheText.length > 0) {
+        NSArray<NSString *> *parts = [cacheText componentsSeparatedByString:@"\n===THEME===\n"];
+        for (NSString *part in parts) {
+            if (part.length < 32) continue;
+            CalibrationData c;
+            if (c.deserialize(part.UTF8String) && c.calibrated) {
+                _themeCache.push_back(std::move(c));
+                if (_themeCache.size() >= 6) break;
+            }
+        }
+    }
 }
 
 - (void)saveCalibration {
@@ -703,6 +737,30 @@ static SafetyNet gSafety;
     std::string blob = _tracker.calibration.serialize();
     NSString *str = [NSString stringWithUTF8String:blob.c_str()];
     [str writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    // Update multi-theme cache (replace matching theme or prepend up to 6 distinct themes).
+    if (_tracker.calibration.calibrated) {
+        bool replaced = false;
+        for (auto &existing : _themeCache) {
+            if (CDCalibrationThemeDist(existing, _tracker.calibration) < 0.045f) {
+                existing = _tracker.calibration;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            _themeCache.insert(_themeCache.begin(), _tracker.calibration);
+            if (_themeCache.size() > 6) _themeCache.resize(6);
+        }
+        NSMutableArray<NSString *> *serialized = [NSMutableArray arrayWithCapacity:_themeCache.size()];
+        for (const auto &c : _themeCache) {
+            NSString *s = [NSString stringWithUTF8String:c.serialize().c_str()];
+            if (s.length) [serialized addObject:s];
+        }
+        NSString *cachePath = [path stringByAppendingString:@".themes"];
+        [[serialized componentsJoinedByString:@"\n===THEME===\n"]
+            writeToFile:cachePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
 }
 
 #pragma mark - Low-Latency Triggers & Capture
@@ -869,9 +927,11 @@ static SafetyNet gSafety;
             self.overlay.boardFrame = CGRectMake(savedRect.x, savedRect.y, savedRect.size, savedRect.size);
         }
         if (![self shouldShowHintsForBoard:savedBoard config:cfg]) {
+            self.overlay.hintsActive = NO;
             [self.overlay showWaitingForTurn:(savedBoard.sideToMove == Color::White) config:cfg];
             return;
         }
+        self.overlay.hintsActive = YES;
         MoveExplanation exp = MoveExplainer::explainMove(savedBoard, saved, oppBefore, oppMove);
         [self.overlay updateAnalysis:saved board:savedBoard explanation:exp config:cfg];
     };
@@ -915,6 +975,7 @@ static SafetyNet gSafety;
         try {
             @try {
                 if (self->_analysisSeq.load() != seq) return;
+                self.overlay.hintsActive = NO;
                 [self.overlay clearBoardOverlay];
                 if (toast.length) [self.overlay showStatusToast:toast];
             } @catch (NSException *e) { (void)e; }
@@ -927,18 +988,80 @@ static SafetyNet gSafety;
 - (BOOL)hostIsCovered:(UIWindow *)host {
     if (!host) return NO;
     @try {
-        UIViewController *root = host.rootViewController;
-        if (root.presentedViewController && !root.presentedViewController.isBeingDismissed) return YES;
-        if (root.transitionCoordinator) return YES;
-        chessdad::Strategy strategy = (chessdad::Strategy)_strategy.load();
-        BOOL isWebHost = [CDScopeGuard isBrowserHost] || (strategy == chessdad::Strategy::WebViewSnapshot);
-        if (!isWebHost && [CDWebCapture largeWebSheetIsVisible]) return YES;
+        // Walk the active presented VC chain (never treat a normal game presentedViewController
+        // such as Chess.com Game 2 / Rematch / Review as a modal blocker!).
+        UIViewController *vc = host.rootViewController;
+        int depth = 0;
+        while (vc && depth++ < 16) {
+            if (vc.transitionCoordinator) return YES;
+            UIViewController *next = vc.presentedViewController;
+            if (!next || next.isBeingDismissed) break;
+            vc = next;
+        }
+        if (vc && vc != host.rootViewController && !vc.isBeingDismissed) {
+            if ([vc isKindOfClass:[UIAlertController class]]) return YES;
+            NSString *cls = NSStringFromClass(vc.class).lowercaseString ?: @"";
+            if ([cls containsString:@"sfsafariviewcontroller"] ||
+                [cls containsString:@"skstoreproduct"] ||
+                [cls containsString:@"uiactivityviewcontroller"] ||
+                [cls containsString:@"mfmailcompose"] ||
+                [cls containsString:@"gadfullscreen"] ||
+                [cls containsString:@"gadad"] ||
+                [cls containsString:@"admob"] ||
+                [cls containsString:@"paywall"]) {
+                return YES;
+            }
+        }
+        // Only skip when another opaque window strictly ABOVE host covers the board area.
         for (UIWindow *w in host.windowScene.windows) {
-            if (!w || w == host || w.hidden || w.alpha < 0.05) continue;
+            if (!w || w == host || w.hidden || w.alpha < 0.85) continue;
+            if (w.windowLevel <= host.windowLevel || w.windowLevel >= UIWindowLevelAlert - 2.0) continue;
             if ([NSStringFromClass(w.class) isEqualToString:@"CDOverlayWindow"]) continue;
-            if (w.bounds.size.height < host.bounds.size.height * 0.55) continue;
-            if (w.bounds.size.width < host.bounds.size.width * 0.70) continue;
+            if (w.bounds.size.height < host.bounds.size.height * 0.70) continue;
+            if (w.bounds.size.width < host.bounds.size.width * 0.75) continue;
             return YES;
+        }
+    } @catch (NSException *e) {
+        (void)e;
+    }
+    return NO;
+}
+
+- (BOOL)hostLooksLikeReviewScreen:(UIWindow *)host {
+    if (!host || ![NSThread isMainThread]) return NO;
+    @try {
+        UIViewController *vc = host.rootViewController;
+        int depth = 0;
+        while (vc && depth++ < 16) {
+            NSString *cls = NSStringFromClass(vc.class).lowercaseString ?: @"";
+            NSString *ttl = vc.title.lowercaseString ?: @"";
+            if ([cls containsString:@"gamereview"] ||
+                [cls containsString:@"selfanalysis"] ||
+                [cls containsString:@"analysisboard"] ||
+                [cls containsString:@"reviewboard"] ||
+                [cls containsString:@"gameanalysis"] ||
+                [cls containsString:@"archivegame"] ||
+                [cls containsString:@"postgame"] ||
+                [cls containsString:@"replay"] ||
+                [ttl containsString:@"game review"] ||
+                [ttl containsString:@"analysis"] ||
+                [ttl containsString:@"مراجعة"] ||
+                [ttl containsString:@"تحليل"]) {
+                return YES;
+            }
+            if (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+                vc = vc.presentedViewController;
+            } else if ([vc isKindOfClass:[UINavigationController class]]) {
+                UIViewController *top = [(UINavigationController *)vc topViewController];
+                if (!top || top == vc) break;
+                vc = top;
+            } else if ([vc isKindOfClass:[UITabBarController class]]) {
+                UIViewController *sel = [(UITabBarController *)vc selectedViewController];
+                if (!sel || sel == vc) break;
+                vc = sel;
+            } else {
+                break;
+            }
         }
     } @catch (NSException *e) {
         (void)e;
@@ -967,8 +1090,8 @@ static SafetyNet gSafety;
     NSTimeInterval now = CACurrentMediaTime();
     if (_visionBusy.load()) {
         if (_busySince == 0) _busySince = now;
-        // Only recover stuck WebKit snapshots after timeout; never pile up extra multi-MB frames on visionQueue.
-        if (_webCapturePending.load() && now - _busySince > 3.5) {
+        // Recover stuck WebKit snapshots (or urgent user force-refresh) after timeout without piling up frames.
+        if ((_webCapturePending.load() && now - _busySince > 3.5) || (urgent && now - _busySince > 2.5)) {
             _webCapturePending.store(false);
             _visionBusy.store(false);
             _busySince = 0;
@@ -981,8 +1104,8 @@ static SafetyNet gSafety;
     }
     int stable = _stableReads.load();
     int missedNow = _missedBoardFrames.load();
-    // A paywall, menu or ad is not a board. Sampling it every frame slows the app.
-    NSTimeInterval minGap = (missedNow >= 2) ? 1.0 : ((stable >= 2) ? 0.38 : 0.20);
+    // Responsive polling tuned for A15 / 120 Hz ProMotion; backs off when off-board.
+    NSTimeInterval minGap = (missedNow >= 3) ? 0.85 : ((stable >= 2) ? 0.32 : 0.16);
     if (!urgent && _lastCaptureTime > 0 && (now - _lastCaptureTime) < minGap) return;
     _lastCaptureTime = now;
 
@@ -1006,11 +1129,11 @@ static SafetyNet gSafety;
     float lowMem = 0.f;
 #ifdef __APPLE__
     size_t avail = os_proc_available_memory();
-    if (avail > 0 && avail < (64ull * 1024ull * 1024ull)) {
+    if (avail > 0 && avail < (36ull * 1024ull * 1024ull)) {
         if (urgent) [self restoreVisibleHints];
         return;
     }
-    if (avail > 0 && avail < (80ull * 1024ull * 1024ull)) lowMem = 1.f;
+    if (avail > 0 && avail < (52ull * 1024ull * 1024ull)) lowMem = 1.f;
 #endif
     CDLogBreadcrumb(@"capture.host.window");
     UIWindow *host = [CDBoardCapture findHostGameWindow];
@@ -1032,9 +1155,8 @@ static SafetyNet gSafety;
     _coveredFrames.store(0);
     {
         float missedN = std::min(1.f, _missedBoardFrames.load() / 6.f);
-        if (gSafety.shouldSkip(0.f, missedN, lowMem)) {
+        if (!urgent && gSafety.shouldSkip(0.f, missedN, lowMem)) {
             CDLogBreadcrumb(@"capture.safety.skip");
-            if (urgent) [self restoreVisibleHints];
             return;
         }
     }
@@ -1167,6 +1289,8 @@ static SafetyNet gSafety;
     input.moves=model.moveLists;
     input.hasOrientation=model.hasOrientation;
     input.whiteAtBottom=model.whiteAtBottom;
+    UIWindow *hostForReview = [CDBoardCapture findHostGameWindow];
+    input.uiHintsReview = [self hostLooksLikeReviewScreen:hostForReview];
 
     NSString *diagnosticReport=nil;
     // discoveryReport enumerates every ObjC class. Never run it in vision-only hosts or outside
@@ -1239,11 +1363,37 @@ static SafetyNet gSafety;
 
         if(self->_resync.exchange(false))self->_tracker.requestResync();
         bool force=self->_forceCalibration.exchange(false);
+        bool midgameBoundsCalibrated=false;
         CDLogBreadcrumb(@"capture.vision.detect.begin");
         TrackerResult result;
         bool visionThrew=false;
         try {
             result=self->_tracker.process(snap,hint,combined,force);
+            // Multi-theme calibration cache: if the user switched board themes mid-session,
+            // try cached themes before giving up on recognition.
+            if (!force && !result.accepted && result.rect.valid() && !self->_themeCache.empty() &&
+                result.reason == "low-confidence board reading") {
+                for (const auto &cachedCal : self->_themeCache) {
+                    if (!cachedCal.calibrated) continue;
+                    auto probe = BoardRecognizer::recognizeBoard(snap, result.rect, cachedCal);
+                    if (AdaptiveVision::reliable(probe)) {
+                        self->_tracker.calibration = cachedCal;
+                        result = self->_tracker.process(snap, result.rect, combined, false);
+                        if (result.accepted) break;
+                    }
+                }
+            }
+            // If user tapped Calibrate mid-game (not at starting position), re-lock board geometry
+            // and refresh hints immediately instead of dropping hints with a dead-end error.
+            if (force && !result.accepted && result.reason == "calibration requires the starting position") {
+                self->_tracker.lastRect = BoardRect();
+                self->_tracker.requestResync();
+                result = self->_tracker.process(snap, hint, combined, false);
+                if (result.accepted) {
+                    midgameBoundsCalibrated = true;
+                    result.changed = true;
+                }
+            }
         } catch (const std::exception& ex) {
             visionThrew=true;
             CDLog(@"ERROR", @"vision process exception: %s", ex.what());
@@ -1314,8 +1464,21 @@ static SafetyNet gSafety;
             self->_lastBoardRect = result.rect;
         }
         self->_hasValidBoard.store(true);
+        BOOL isReview = result.isReviewMode ? YES : NO;
+        self->_isReviewMode.store(result.isReviewMode);
         BoardRect rect=result.rect;
         BOOL white=result.whiteAtBottom;
+        if (result.newGame) {
+            self->_manualOrientUntil.store(0.0);
+        }
+        // Sync whiteAtBottom synchronously BEFORE triggerAnalysisForCurrentBoard so CDHintSideMySide
+        // immediately sees the right bottom side (White or Black) on Frame 1 of Game 2!
+        CDConfig *syncCfg = [CDConfig sharedConfig];
+        if (CACurrentMediaTime() >= self->_manualOrientUntil.load() && syncCfg.whiteAtBottom != white) {
+            syncCfg.whiteAtBottom = white;
+        } else {
+            white = syncCfg.whiteAtBottom;
+        }
         self->_pendingStages.fetch_add(1);
         [CDLogger markStageInProgress:@"capture.result.dispatch" bundleID:guardBid];
         CDLogBreadcrumb(@"capture.result.dispatch");
@@ -1327,6 +1490,7 @@ static SafetyNet gSafety;
                     CDLogBreadcrumb(@"capture.overlay.draw.begin");
                     if (self.overlay && rectSize >= 64) {
                         self.overlay.boardFrame=CGRectMake(rectX,rectY,rectSize,rectSize);
+                        self.overlay.reviewMode = isReview;
                         CDConfig *live=[CDConfig sharedConfig];
                         if(live.whiteAtBottom!=white) {
                             live.whiteAtBottom=white;
@@ -1334,7 +1498,13 @@ static SafetyNet gSafety;
                         }
                         if(force) {
                             BOOL ar=live.language==0;
-                            [self.overlay showStatusToast:ar?@"تمت المعايرة بنجاح ✓":@"Calibration saved ✓"];
+                            if (midgameBoundsCalibrated) {
+                                [self.overlay showStatusToast:ar
+                                    ? @"تم تحديث موقع الرقعة ✓ (المعايرة الكاملة عند بداية المباراة)"
+                                    : @"Board bounds updated ✓ (full calibration at move 0)"];
+                            } else {
+                                [self.overlay showStatusToast:ar?@"تمت المعايرة بنجاح ✓":@"Calibration saved ✓"];
+                            }
                         }
                     }
                     CDLogBreadcrumb(@"capture.overlay.draw.end");
@@ -1356,12 +1526,14 @@ static SafetyNet gSafety;
                 self->_lastAnalysis = AnalysisResult{};
                 self->_lastAnalyzedFEN.clear();
                 self->_lastAnalyzedEngineKey.clear();
+                self->_gameMovesSAN.clear();
                 self->_boardBeforeOpp.reset();
                 self->_lastOppMove.reset();
             }
             [self.engineQueue async:^{ if(self->_engine && self->_engineReady.load()) self->_engine->newGame(); }];
             dispatch_async(dispatch_get_main_queue(), ^{
                 @try {
+                    self.overlay.hintsActive = NO;
                     [self.overlay clearBoardOverlay];
                 } @catch (NSException *e) { (void)e; }
             });
@@ -1371,16 +1543,28 @@ static SafetyNet gSafety;
             for (const auto& mv : result.moves) if (!mv.isValid()) movesOk = false;
             if (movesOk) {
                 ChessBoard prev=result.previous;
+                std::vector<std::string> newSANs;
                 for(size_t i=0;i+1<result.moves.size();++i) {
                     const Move& step = result.moves[i];
                     if (pieceColor(prev.at(step.from)) != prev.sideToMove) { movesOk = false; break; }
+                    newSANs.push_back(prev.moveToSAN(step));
                     prev=prev.applyMove(step);
                 }
                 if (movesOk) {
                     Move last=result.moves.back();
                     if (pieceColor(prev.at(last.from)) == prev.sideToMove) {
+                        newSANs.push_back(prev.moveToSAN(last));
+                        if (!result.isReviewMode) {
+                            std::lock_guard<std::mutex> lock(self->_stateLock);
+                            for (const auto &s : newSANs) {
+                                self->_gameMovesSAN.push_back(s);
+                                if (self->_gameMovesSAN.size() > 400) self->_gameMovesSAN.erase(self->_gameMovesSAN.begin());
+                            }
+                        }
                         Color userColor=white?Color::White:Color::Black;
-                        if(prev.sideToMove==userColor&&[CDConfig sharedConfig].blunderSensitivity!=CDBlunderSensitivityOff&&![self copyLastAnalysis].lines.empty()) {
+                        BOOL wantBlunder = (syncCfg.blunderSensitivity != CDBlunderSensitivityOff);
+                        BOOL wantQuality = syncCfg.showMoveQuality;
+                        if(!result.isReviewMode && prev.sideToMove==userColor && (wantBlunder || wantQuality) && ![self copyLastAnalysis].lines.empty()) {
                             [self checkPostMoveBlunder:prev playedMove:last];
                         } else {
                             {
@@ -1388,14 +1572,19 @@ static SafetyNet gSafety;
                                 self->_boardBeforeOpp=prev;
                                 self->_lastOppMove=last;
                             }
-                            dispatch_async(dispatch_get_main_queue(), ^{[self.overlay hideBlunderWarning];});
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                [self.overlay hideBlunderWarning];
+                                [self.overlay clearMoveQualityBadge];
+                            });
                         }
                     }
                 }
             }
         }
         bool refresh=self->_refreshDisplay.exchange(false);
-        if(result.changed||force||refresh)[self triggerAnalysisForCurrentBoard];
+        BOOL needMissingHints = [self copyLastAnalysis].lines.empty() && !self->_gameOverShown.load() &&
+                                self->_engineReady.load() && [self shouldShowHintsForBoard:self->_tracker.board config:syncCfg];
+        if(result.changed||force||refresh||needMissingHints)[self triggerAnalysisForCurrentBoard];
         CDLogBreadcrumb(@"capture.result.dispatch.done");
         self->_visionBusy.store(false);
         [self decrementPendingStageForBundle:guardBid];
@@ -1467,9 +1656,23 @@ static SafetyNet gSafety;
         dispatch_async(dispatch_get_main_queue(), ^{
             @try {
                 if (self->_analysisSeq.load() != seq || !self->_hasValidBoard.load()) return;
+                self.overlay.hintsActive = NO;
+                [self.overlay clearThreatMove];
                 [self.overlay showWaitingForTurn:whiteTurn config:[CDConfig sharedConfig]];
             } @catch (NSException *e) { (void)e; }
         });
+        // Quiet opponent-turn Hash warmup (Ponder) so transposition table is already hot when opponent moves!
+        if (cfg.ponderOnOpponentTurn && _engineReady.load() && self->_engine &&
+            NSProcessInfo.processInfo.thermalState <= NSProcessInfoThermalStateFair) {
+            std::string ponderFen = boardSnap.toFEN();
+            if (!ponderFen.empty()) {
+                if (self->_engine) self->_engine->stop();
+                [self.engineQueue async:^{
+                    if (self->_analysisSeq.load() != seq || self->_inBackground.load()) return;
+                    self->_engine->ponderWarmup(ponderFen, 420);
+                }];
+            }
+        }
         return;
     }
 
@@ -1494,6 +1697,9 @@ static SafetyNet gSafety;
 
     uint64_t seq = ++_analysisSeq;
     EngineConfig eCfg = [cfg toEngineConfigApplyingThermalCap:YES];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try { [self.overlay clearThreatMove]; } @catch (NSException *e) { (void)e; }
+    });
 
     // Signal cancellation cleanly (StockfishWrapper guards stop() against go()/newGame()).
     if (self->_engine) self->_engine->stop();
@@ -1513,6 +1719,7 @@ static SafetyNet gSafety;
                                     if (self->_analysisSeq.load() != seq || !self->_hasValidBoard.load()) return;
                                     CDConfig *liveCfg = [CDConfig sharedConfig];
                                     if (!liveCfg.enabled || ![self shouldShowHintsForBoard:boardSnap config:liveCfg]) return;
+                                    self.overlay.hintsActive = !prog.lines.empty();
                                     [self.overlay updateAnalysis:prog board:boardSnap explanation:exp config:liveCfg];
                                 } @catch (NSException *e) {
                                     CDLog(@"ERROR", @"progressive overlay update exception: %@", e);
@@ -1550,12 +1757,44 @@ static SafetyNet gSafety;
                     if (self->_analysisSeq.load() != seq || !self->_hasValidBoard.load()) return;
                     CDConfig *liveCfg = [CDConfig sharedConfig];
                     if (!liveCfg.enabled || ![self shouldShowHintsForBoard:boardSnap config:liveCfg]) return;
+                    self.overlay.hintsActive = YES;
                     [self.overlay updateAnalysis:res board:boardSnap explanation:finalExp config:liveCfg];
                 } @catch (NSException *e) {
                     CDLog(@"ERROR", @"final overlay update exception: %@", e);
                 }
             } catch (...) {}
         });
+
+        // Fast non-blocking Opponent Threat Arrow probe (runs strictly AFTER primary hints are displayed)
+        CDConfig *threatCfg = [CDConfig sharedConfig];
+        if (threatCfg.showThreatArrow && !self->_inBackground.load() &&
+            self->_analysisSeq.load() == seq && !boardSnap.inCheck(boardSnap.sideToMove)) {
+            ChessBoard nullBoard = boardSnap;
+            nullBoard.sideToMove = opposite(boardSnap.sideToMove);
+            nullBoard.epSquare = -1;
+            if (CDIsStrictlyValidForEngine(nullBoard) && !nullBoard.generateLegalMoves().empty()) {
+                auto threatLine = self->_engine->findBestThreatMove(nullBoard.toFEN(), 140);
+                if (self->_analysisSeq.load() == seq && threatLine && !threatLine->uciMoves.empty()) {
+                    auto tmv = nullBoard.parseUCI(threatLine->uciMoves[0]);
+                    if (tmv) {
+                        int curOppCp = -res.lines[0].normalizedCp();
+                        int threatOppCp = threatLine->normalizedCp();
+                        BOOL isRealThreat = (threatLine->isMate && threatLine->mateIn > 0) ||
+                                            (nullBoard.at(tmv->to) != Piece::Empty) ||
+                                            (threatOppCp - curOppCp >= 130);
+                        if (isRealThreat) {
+                            Move threatMoveCopy = *tmv;
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                @try {
+                                    if (self->_analysisSeq.load() != seq || !self->_hasValidBoard.load()) return;
+                                    [self.overlay updateThreatMove:threatMoveCopy forBoard:boardSnap];
+                                } @catch (NSException *e) { (void)e; }
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }];
 }
 
@@ -1568,6 +1807,10 @@ static SafetyNet gSafety;
 
     int sq = [CDBoardCapture squareForPoint:pt inBoardFrame:self.overlay.boardFrame whiteAtBottom:cfg.whiteAtBottom];
     if (sq < 0) return;
+
+    if (cfg.smartFadeOnTouch) {
+        [self.overlay setBoardOverlayFaded:YES];
+    }
 
     ChessBoard b;
     {
@@ -1597,6 +1840,9 @@ static SafetyNet gSafety;
 
 - (void)handleTouchEndedAtPoint:(CGPoint)pt {
     CDConfig *cfg = [CDConfig sharedConfig];
+    if (self.overlay) {
+        [self.overlay setBoardOverlayFaded:NO];
+    }
     if (!self.started || !cfg.enabled || _suspended.load()) return;
     _lastHoveredToSq = -1;
     // screen-only-manual captures only from the floating button. A finger-up during
@@ -1637,15 +1883,19 @@ static SafetyNet gSafety;
         }
     }
 
-    // Slow path: run fast Stockfish searchmoves (150ms) off main thread
+    // Slow path: run fast Stockfish searchmoves (150ms) off main thread; cancel superseded hovers
     if (!CDIsStrictlyValidForEngine(b)) return;
     std::string fen = b.toFEN();
     std::string candUCI = cand.toUCI();
     BlunderThresholds thresh = [cfg toBlunderThresholds];
+    static std::atomic<uint64_t> gHoverSeq{0};
+    uint64_t hoverSeq = ++gHoverSeq;
+    uint64_t aSeq = _analysisSeq.load();
     [self.engineQueue async:^{
+        if (gHoverSeq.load() != hoverSeq || self->_analysisSeq.load() != aSeq) return;
         if (!self->_engine || !self->_engine->isInitialized()) return;
         auto candLine = self->_engine->evaluateCandidateMove(fen, candUCI, 150);
-        if (!candLine) return;
+        if (!candLine || gHoverSeq.load() != hoverSeq || self->_analysisSeq.load() != aSeq) return;
         BlunderWarning w = MoveExplainer::classifyBlunder(b, cand, bestLine, *candLine, thresh);
         dispatch_async(dispatch_get_main_queue(), ^{
             @try { [self.overlay showBlunderWarning:w config:[CDConfig sharedConfig]]; } @catch (NSException *e) { (void)e; }
@@ -1661,22 +1911,43 @@ static SafetyNet gSafety;
     AnalysisResult saved = [self copyLastAnalysis];
     if (saved.lines.empty()) return;
     PVLine bestLine = saved.lines[0];
-    if (uci == bestLine.bestMove()) return;
+    BlunderThresholds thresh = [cfg toBlunderThresholds];
+
+    // Fast path: exact #1 engine move or already inside MultiPV cache (0ms Stockfish cost!)
+    for (const auto &l : saved.lines) {
+        if (l.bestMove() == uci) {
+            MoveQualityBadge badge = MoveExplainer::classifyMoveQuality(played, bestLine, l, thresh);
+            BlunderWarning w = MoveExplainer::classifyBlunder(boardBefore, played, bestLine, l, thresh);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @try {
+                    if ([CDConfig sharedConfig].showMoveQuality) [self.overlay showMoveQualityBadge:badge];
+                    if (w.severity != BlunderSeverity::None && [CDConfig sharedConfig].blunderSensitivity != CDBlunderSensitivityOff) {
+                        [self.overlay showBlunderWarning:w config:[CDConfig sharedConfig]];
+                    }
+                } @catch (NSException *e) { (void)e; }
+            });
+            return;
+        }
+    }
 
     std::string fen = boardBefore.toFEN();
-    BlunderThresholds thresh = [cfg toBlunderThresholds];
     ChessBoard bCopy = boardBefore;
     Move mCopy = played;
     [self.engineQueue async:^{
         if (!self->_engine || !self->_engine->isInitialized()) return;
         auto candLine = self->_engine->evaluateCandidateMove(fen, uci, 160);
         if (!candLine) return;
+        MoveQualityBadge badge = MoveExplainer::classifyMoveQuality(mCopy, bestLine, *candLine, thresh);
         BlunderWarning w = MoveExplainer::classifyBlunder(bCopy, mCopy, bestLine, *candLine, thresh);
-        if (w.severity != BlunderSeverity::None) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                @try { [self.overlay showBlunderWarning:w config:[CDConfig sharedConfig]]; } @catch (NSException *e) { (void)e; }
-            });
-        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @try {
+                CDConfig *live = [CDConfig sharedConfig];
+                if (live.showMoveQuality) [self.overlay showMoveQualityBadge:badge];
+                if (w.severity != BlunderSeverity::None && live.blunderSensitivity != CDBlunderSensitivityOff) {
+                    [self.overlay showBlunderWarning:w config:live];
+                }
+            } @catch (NSException *e) { (void)e; }
+        });
     }];
 }
 
@@ -1847,43 +2118,208 @@ static SafetyNet gSafety;
     }
 }
 
-- (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom {
-    // The visible board remains authoritative; refresh it using the requested orientation as a starting point.
+- (void)overlayDidRequestShowHints {
+    if (_safeMode.load()) {
+        BOOL ar = ([CDConfig sharedConfig].language == 0);
+        NSString *stage = [CDLogger safeModeStageForBundleID:NSBundle.mainBundle.bundleIdentifier ?: @"unknown"] ?: @"?";
+        [self.overlay showStatusToast:ar
+            ? [NSString stringWithFormat:@"وضع الأمان: كراش سابق عند %@. أعد الضبط من الإعدادات", stage]
+            : [NSString stringWithFormat:@"Safe mode: previous crash at %@. Reset from Settings", stage]];
+        return;
+    }
+    if (_detached.load()) {
+        BOOL ar = ([CDConfig sharedConfig].language == 0);
+        [self.overlay showStatusToast:ar ? @"ChessDaD غير مرتبط بهذا التطبيق الآن" : @"ChessDaD is not bound to this app now"];
+        return;
+    }
+    CDConfig *cfg = [CDConfig sharedConfig];
+    if (!cfg.enabled) {
+        cfg.enabled = YES;
+        [cfg save];
+        [self.overlay applyConfig:cfg];
+    }
+    gSafety.reset();
+    _suspended.store(false);
+    _userActivatedCapture.store(true);
+    _missedBoardFrames.store(0);
+    _validRectMisses.store(0);
+    _coveredFrames.store(0);
+    _gameOverShown.store(false);
+    _stableReads.store(0);
     _refreshDisplay.store(true);
+    _urgentCapture.store(true);
+    if (_visionBusy.load() && _busySince > 0 && (CACurrentMediaTime() - _busySince) > 2.0) {
+        _webCapturePending.store(false);
+        _visionBusy.store(false);
+        _busySince = 0;
+    }
     {
         std::lock_guard<std::mutex> lock(_stateLock);
         _lastAnalyzedFEN.clear();
         _lastAnalyzedEngineKey.clear();
     }
-    [self.visionQueue async:^{
-        self->_tracker.calibration.whiteAtBottom=whiteAtBottom;
-        if (self->_hasValidBoard.load()) {
-            [self triggerAnalysisForCurrentBoard];
-        }
-    }];
-    [self scheduleDebouncedCapture:0.05];
+    if (!_engineReady.load() && !_engineInitInFlight.load()) {
+        _engineInitAttempted.store(false);
+        [self initializeEngineAsync];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.overlay) [self attachOverlayWindow];
+        self.overlay.hidden = NO;
+        [self startHeartbeatTimer];
+        [self restoreVisibleHints];
+        BOOL ar = (cfg.language == 0);
+        [self.overlay showStatusToast:ar ? @"⚡ جاري إظهار وتحديث التلميحات..." : @"⚡ Showing & refreshing hints..."];
+        [self performCaptureCycle];
+    });
 }
 
-- (void)overlayDidRequestCalibrate {
-    _forceCalibration.store(true);
-    [self scheduleDebouncedCapture:0.05];
-}
-
-- (void)overlayDidRequestResync {
-    _resync.store(true);
+- (void)overlayDidToggleOrientation:(BOOL)whiteAtBottom {
+    _manualOrientUntil.store(CACurrentMediaTime() + 5.0);
+    gSafety.reset();
+    _suspended.store(false);
+    _userActivatedCapture.store(true);
     _missedBoardFrames.store(0);
+    _validRectMisses.store(0);
+    _coveredFrames.store(0);
+    _gameOverShown.store(false);
+    _stableReads.store(0);
+    _refreshDisplay.store(true);
+    _urgentCapture.store(true);
     ++_analysisSeq;
-    _hasValidBoard.store(false);
+    if (_engine) _engine->stop();
     {
         std::lock_guard<std::mutex> lock(_stateLock);
         _lastAnalysis = AnalysisResult{};
         _lastAnalyzedFEN.clear();
         _lastAnalyzedEngineKey.clear();
+        _boardBeforeOpp.reset();
+        _lastOppMove.reset();
     }
-    [self.overlay clearBoardOverlay];
-    [self scheduleDebouncedCapture:0.05];
+    [self.visionQueue async:^{
+        self->_tracker.calibration.whiteAtBottom = whiteAtBottom;
+        self->_tracker.requestResync();
+    }];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.overlay) [self attachOverlayWindow];
+        self.overlay.hintsActive = NO;
+        [self.overlay clearBoardOverlay];
+        [self startHeartbeatTimer];
+        [self performCaptureCycle];
+    });
+}
+
+- (void)overlayDidRequestCalibrate {
+    gSafety.reset();
+    _suspended.store(false);
+    _userActivatedCapture.store(true);
+    _missedBoardFrames.store(0);
+    _validRectMisses.store(0);
+    _coveredFrames.store(0);
+    _gameOverShown.store(false);
+    _stableReads.store(0);
+    _manualOrientUntil.store(0.0);
+    _forceCalibration.store(true);
+    _refreshDisplay.store(true);
+    _urgentCapture.store(true);
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        _lastAnalyzedFEN.clear();
+        _lastAnalyzedEngineKey.clear();
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.overlay) [self attachOverlayWindow];
+        [self startHeartbeatTimer];
+        [self performCaptureCycle];
+    });
+}
+
+- (void)overlayDidRequestResync {
+    gSafety.reset();
+    _suspended.store(false);
+    _userActivatedCapture.store(true);
+    _resync.store(true);
+    _missedBoardFrames.store(0);
+    _validRectMisses.store(0);
+    _coveredFrames.store(0);
+    _gameOverShown.store(false);
+    _stableReads.store(0);
+    _manualOrientUntil.store(0.0);
+    _refreshDisplay.store(true);
+    _urgentCapture.store(true);
+    if (_visionBusy.load() && _busySince > 0 && (CACurrentMediaTime() - _busySince) > 2.0) {
+        _webCapturePending.store(false);
+        _visionBusy.store(false);
+        _busySince = 0;
+    }
+    ++_analysisSeq;
+    _hasValidBoard.store(false);
+    if (_engine) _engine->stop();
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        _lastAnalysis = AnalysisResult{};
+        _lastAnalyzedFEN.clear();
+        _lastAnalyzedEngineKey.clear();
+        _gameMovesSAN.clear();
+        _boardBeforeOpp.reset();
+        _lastOppMove.reset();
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.overlay) [self attachOverlayWindow];
+        self.overlay.hintsActive = NO;
+        [self.overlay clearBoardOverlay];
+        [self startHeartbeatTimer];
+        BOOL ar = ([CDConfig sharedConfig].language == 0);
+        [self.overlay showStatusToast:ar ? @"جاري إعادة مزامنة الرقعة..." : @"Re-syncing board..."];
+        [self performCaptureCycle];
+    });
+}
+
+- (void)overlayDidRequestCopyFEN {
+    std::string fen;
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        fen = _currentBoard.toFEN();
+    }
     BOOL ar = ([CDConfig sharedConfig].language == 0);
-    [self.overlay showStatusToast:ar ? @"جاري إعادة مزامنة الرقعة..." : @"Re-syncing board..."];
+    if (fen.empty()) {
+        [self.overlay showStatusToast:ar ? @"لا توجد رقعة مرصودة للنسخ" : @"No board detected to copy"];
+        return;
+    }
+    NSString *fenStr = [NSString stringWithUTF8String:fen.c_str()];
+    UIPasteboard.generalPasteboard.string = fenStr;
+    [self.overlay showStatusToast:ar ? @"📋 تم نسخ وضعية FEN للحافظة ✓" : @"📋 FEN copied to clipboard ✓"];
+}
+
+- (void)overlayDidRequestCopyPGN {
+    std::vector<std::string> moves;
+    std::string fen;
+    {
+        std::lock_guard<std::mutex> lock(_stateLock);
+        moves = _gameMovesSAN;
+        fen = _currentBoard.toFEN();
+    }
+    BOOL ar = ([CDConfig sharedConfig].language == 0);
+    NSMutableString *pgn = [NSMutableString string];
+    if (moves.empty()) {
+        if (fen.empty()) {
+            [self.overlay showStatusToast:ar ? @"لا توجد نقلات مسجّلة بعد" : @"No moves recorded yet"];
+            return;
+        }
+        [pgn appendFormat:@"[SetUp \"1\"]\n[FEN \"%s\"]\n*", fen.c_str()];
+    } else {
+        for (size_t i = 0; i < moves.size(); ++i) {
+            if ((i % 2) == 0) {
+                [pgn appendFormat:@"%zu. %s ", (i / 2) + 1, moves[i].c_str()];
+            } else {
+                [pgn appendFormat:@"%s ", moves[i].c_str()];
+            }
+        }
+        [pgn appendString:@"*"];
+    }
+    UIPasteboard.generalPasteboard.string = [pgn stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    [self.overlay showStatusToast:ar
+        ? [NSString stringWithFormat:@"📜 تم نسخ PGN (%zu نقلة) ✓", moves.size()]
+        : [NSString stringWithFormat:@"📜 PGN copied (%zu moves) ✓", moves.size()]];
 }
 
 @end

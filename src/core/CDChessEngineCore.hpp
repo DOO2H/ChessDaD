@@ -43,6 +43,13 @@ public:
     };
     DiffMatch inferMovesFromObservedGrid(const std::array<Piece, 64>& observed, int minMatchedSquares = 62) const;
 
+    struct HangingPiece {
+        int   square = -1;
+        Color color  = Color::None;
+        bool  undefended = false;
+    };
+    std::vector<HangingPiece> findHangingPieces() const;
+
     int materialScore(Color c) const;
 };
 

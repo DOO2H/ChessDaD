@@ -27,6 +27,10 @@ void CDInstallAltStackForCurrentThread(void) {
 #include <signal.h>
 #include <execinfo.h>
 #include <limits.h>
+#include <dlfcn.h>
+#ifdef __APPLE__
+#include <sys/ucontext.h>
+#endif
 #import "CDAppDiscovery.h"
 #include <stdlib.h>
 static NSString *CDGuardDir(NSString *jbRoot);
@@ -106,6 +110,15 @@ static void CDAppendHexToBuf(char *buf, size_t cap, size_t *pos, uintptr_t v) {
     while (r > 0 && *pos + 1 < cap) buf[(*pos)++] = rev[--r];
 }
 
+static const char *CDBasenameSafe(const char *path) {
+    if (!path) return "?";
+    const char *slash = path;
+    for (const char *p = path; *p; ++p) {
+        if (*p == '/') slash = p + 1;
+    }
+    return *slash ? slash : path;
+}
+
 static void CDWriteAllAsyncSafe(int fd, const char *s) {
     if (fd < 0 || !s) return;
     size_t len = 0;
@@ -115,6 +128,26 @@ static void CDWriteAllAsyncSafe(int fd, const char *s) {
         ssize_t n = write(fd, s + off, len - off);
         if (n <= 0) break;
         off += (size_t)n;
+    }
+}
+
+static void CDAppendAddrSymbol(char *buf, size_t cap, size_t *pos, const char *label, uintptr_t addr) {
+    if (!addr) return;
+    CDAppendStrToBuf(buf, cap, pos, label);
+    CDAppendHexToBuf(buf, cap, pos, addr);
+    Dl_info dli;
+    if (dladdr((const void *)addr, &dli) != 0 && dli.dli_fname) {
+        CDAppendStrToBuf(buf, cap, pos, "(");
+        CDAppendStrToBuf(buf, cap, pos, CDBasenameSafe(dli.dli_fname));
+        if (dli.dli_fbase && addr >= (uintptr_t)dli.dli_fbase) {
+            CDAppendStrToBuf(buf, cap, pos, "+");
+            CDAppendHexToBuf(buf, cap, pos, addr - (uintptr_t)dli.dli_fbase);
+        }
+        if (dli.dli_sname) {
+            CDAppendStrToBuf(buf, cap, pos, " ");
+            CDAppendStrToBuf(buf, cap, pos, dli.dli_sname);
+        }
+        CDAppendStrToBuf(buf, cap, pos, ")");
     }
 }
 
@@ -130,7 +163,6 @@ static void CDDumpBacktraceAsyncSafe(int fd) {
 
 static volatile sig_atomic_t gCrashOnce = 0;
 static void CDSignalCrashInfoHandler(int sig, siginfo_t *info, void *ucontext) {
-    (void)ucontext;
     // raise() without resetting the disposition re-enters this handler and
     // freezes the app: the log fills with the same line and the process never returns.
     if (gCrashOnce) _exit(128 + (sig & 0x7f));
@@ -142,9 +174,24 @@ static void CDSignalCrashInfoHandler(int sig, siginfo_t *info, void *ucontext) {
 #ifdef __APPLE__
         if (pthread_getname_np(pthread_self(), tname, sizeof(tname)) != 0) tname[0] = '\0';
 #endif
-        char buf[640];
+        uintptr_t pc = 0, lr = 0, sp = 0, fp = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (ucontext) {
+            ucontext_t *uc = (ucontext_t *)ucontext;
+            if (uc->uc_mcontext) {
+                pc = (uintptr_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+                lr = (uintptr_t)__darwin_arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
+                sp = (uintptr_t)__darwin_arm_thread_state64_get_sp(uc->uc_mcontext->__ss);
+                fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
+            }
+        }
+#else
+        (void)ucontext;
+#endif
+        // 1. Write core async-signal-safe crash header FIRST (before dladdr/frame walk)
+        char buf[768];
         size_t pos = 0;
-        CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] v1.0.36 signal=");
+        CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] v1.0.37 signal=");
         CDAppendIntToBuf(buf, sizeof(buf), &pos, sig);
         if (info) {
             CDAppendStrToBuf(buf, sizeof(buf), &pos, " code=");
@@ -152,6 +199,10 @@ static void CDSignalCrashInfoHandler(int sig, siginfo_t *info, void *ucontext) {
             CDAppendStrToBuf(buf, sizeof(buf), &pos, " addr=");
             CDAppendHexToBuf(buf, sizeof(buf), &pos, (uintptr_t)info->si_addr);
         }
+        if (pc) { CDAppendStrToBuf(buf, sizeof(buf), &pos, " pc="); CDAppendHexToBuf(buf, sizeof(buf), &pos, pc); }
+        if (lr) { CDAppendStrToBuf(buf, sizeof(buf), &pos, " lr="); CDAppendHexToBuf(buf, sizeof(buf), &pos, lr); }
+        if (sp) { CDAppendStrToBuf(buf, sizeof(buf), &pos, " sp="); CDAppendHexToBuf(buf, sizeof(buf), &pos, sp); }
+        if (fp) { CDAppendStrToBuf(buf, sizeof(buf), &pos, " fp="); CDAppendHexToBuf(buf, sizeof(buf), &pos, fp); }
         if (tname[0]) {
             CDAppendStrToBuf(buf, sizeof(buf), &pos, " thread=");
             CDAppendStrToBuf(buf, sizeof(buf), &pos, tname);
@@ -160,12 +211,47 @@ static void CDSignalCrashInfoHandler(int sig, siginfo_t *info, void *ucontext) {
         CDAppendStrToBuf(buf, sizeof(buf), &pos, CDGetLastBreadcrumbSafe());
         if (pos + 1 < sizeof(buf)) buf[pos++] = '\n';
         buf[pos] = '\0';
-        size_t off = 0;
-        while (off < pos) {
-            ssize_t n = write(fd, buf + off, pos - off);
-            if (n <= 0) break;
-            off += (size_t)n;
+        CDWriteAllAsyncSafe(fd, buf);
+
+        // 2. Resolve pc/lr image+offset and safely walk the faulting thread's FP chain
+        // (works even on SA_ONSTACK where iOS backtrace() returns 0).
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (pc || lr) {
+            char sbuf[512];
+            size_t spos = 0;
+            CDAppendStrToBuf(sbuf, sizeof(sbuf), &spos, "[CRASH-REG]");
+            if (pc) CDAppendAddrSymbol(sbuf, sizeof(sbuf), &spos, " pc=", pc);
+            if (lr) CDAppendAddrSymbol(sbuf, sizeof(sbuf), &spos, " lr=", lr);
+            if (spos + 1 < sizeof(sbuf)) sbuf[spos++] = '\n';
+            sbuf[spos] = '\0';
+            CDWriteAllAsyncSafe(fd, sbuf);
         }
+        uintptr_t stackTop = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+        size_t stackSize = pthread_get_stacksize_np(pthread_self());
+        uintptr_t stackBot = (stackTop > stackSize) ? (stackTop - stackSize) : 0;
+        uintptr_t curFp = fp;
+        if (curFp && stackBot && curFp >= stackBot && curFp + 16 <= stackTop && (curFp & 7) == 0) {
+            CDWriteAllAsyncSafe(fd, "[CRASH-FP]\n");
+            for (int depth = 0; depth < 16; ++depth) {
+                uintptr_t nextFp = *(const uintptr_t *)curFp;
+                uintptr_t retAddr = *(const uintptr_t *)(curFp + sizeof(uintptr_t));
+                // Strip arm64e PAC signature bits if present
+                uintptr_t cleanRet = retAddr & 0x0000007fffffffffULL;
+                if (!cleanRet) break;
+                char fbuf[256];
+                size_t fpos = 0;
+                CDAppendStrToBuf(fbuf, sizeof(fbuf), &fpos, "#");
+                CDAppendIntToBuf(fbuf, sizeof(fbuf), &fpos, depth);
+                CDAppendAddrSymbol(fbuf, sizeof(fbuf), &fpos, " ", cleanRet);
+                if (fpos + 1 < sizeof(fbuf)) fbuf[fpos++] = '\n';
+                fbuf[fpos] = '\0';
+                CDWriteAllAsyncSafe(fd, fbuf);
+                if (nextFp <= curFp || nextFp < stackBot || nextFp + 16 > stackTop || (nextFp & 7) != 0) break;
+                curFp = nextFp;
+            }
+            CDWriteAllAsyncSafe(fd, "[/CRASH-FP]\n");
+        }
+#endif
         CDDumpBacktraceAsyncSafe(fd);
         close(fd);
     }
@@ -181,7 +267,7 @@ static void CDTerminateHandler(void) {
         if (fd >= 0) {
             char buf[768];
             size_t pos = 0;
-            CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] v1.0.36 std::terminate last_breadcrumb=");
+            CDAppendStrToBuf(buf, sizeof(buf), &pos, "[CRASH] v1.0.37 std::terminate last_breadcrumb=");
             CDAppendStrToBuf(buf, sizeof(buf), &pos, CDGetLastBreadcrumbSafe());
             std::type_info *ti = abi::__cxa_current_exception_type();
             if (ti && ti->name()) {
@@ -448,7 +534,7 @@ static NSString *CDReadTextSafe(NSString *path, NSString **statusOut) {
 
 + (NSString *)buildDiagnosticReportWithJailbreakRoot:(NSString *)jbRoot {
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"=== ChessDaD v1.0.36 Diagnostic Report (%@) ===\n", CDTimestampNow()];
+    [out appendFormat:@"=== ChessDaD v1.0.37 Diagnostic Report (%@) ===\n", CDTimestampNow()];
     [out appendFormat:@"UID=%u EUID=%u Process=%@\n\n", (unsigned)getuid(), (unsigned)geteuid(), CDProcessLabel()];
 
     // 1. Filter plist

@@ -56,6 +56,29 @@ int samePieces(const std::array<Piece,64>& a,const std::array<Piece,64>& b) {
     for(int i=0;i<64;++i) if(a[i]==b[i]) ++n;
     return n;
 }
+std::array<Piece,64> rotated180(const std::array<Piece,64>& s) {
+    std::array<Piece,64> out{};
+    for(int i=0;i<64;++i) out[63-i]=s[i];
+    return out;
+}
+// True when pieces sit overwhelmingly on the opposite side's home ranks
+// (e.g., Game 2 switched White <-> Black at bottom, or midgame joined upside-down).
+bool orientationLooksInverted(const std::array<Piece,64>& s) {
+    int wrong=0, right=0;
+    for(int sq=0;sq<64;++sq) {
+        int r=squareRank(sq);
+        Piece p=s[sq];
+        if(p==Piece::BP&&(r==1||r==2)) wrong+=(r==1?2:1);
+        else if(p==Piece::WP&&(r==5||r==6)) wrong+=(r==6?2:1);
+        else if(p==Piece::WP&&(r==1||r==2)) right+=(r==1?2:1);
+        else if(p==Piece::BP&&(r==5||r==6)) right+=(r==6?2:1);
+        else if(p==Piece::BK&&r==0) wrong+=3;
+        else if(p==Piece::WK&&r==7) wrong+=3;
+        else if(p==Piece::WK&&r==0) right+=3;
+        else if(p==Piece::BK&&r==7) right+=3;
+    }
+    return wrong>=8 && right<=2;
+}
 // A highlight flips one or two labels. If the confident squares still match the
 // previous position, restore those labels, or snap onto the one legal move.
 void repairReading(const ChessBoard& prev, RecognitionOutput& rec) {
@@ -72,6 +95,7 @@ void repairReading(const ChessBoard& prev, RecognitionOutput& rec) {
     bool confidentDiff=false;
     int conf=0;
     for(int i=0;i<64;++i) {
+        if(rec.squareScores[i]<=0.35f) return; // Severely occluded square (dialog/cover) — never mask it
         bool low=rec.squareScores[i]<0.58f || rec.squareMargins[i]<0.02f;
         if(low) continue;
         ++conf;
@@ -255,6 +279,7 @@ void learnTurn(const std::array<Piece,64>& sq,Color side) {
 
 std::optional<ChessBoard> PositionTracker::resolve(const RGBImage& im,const std::array<Piece,64>& squares,
                                                    const TrackerInput& in,TrackerResult& out) {
+    matchedHistory_=false;
     if(squares==ChessBoard::startPosition().squares) {
         learnTurn(squares, Color::White);
         return ChessBoard::startPosition();
@@ -274,6 +299,7 @@ std::optional<ChessBoard> PositionTracker::resolve(const RGBImage& im,const std:
         }
         for(auto it=history_.rbegin();it!=history_.rend();++it)
             if(it->squares==squares) {
+                matchedHistory_=true;
                 learnTurn(squares, it->sideToMove);
                 return *it;
             }
@@ -379,14 +405,16 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
             out.rect=rect;
             out.reason="piece moving";
             out.whiteAtBottom=calibration.whiteAtBottom;
+            out.isReviewMode=reviewMode_||in.uiHintsReview;
             return out;
         }
-        if(stable) {
+        if(stable && in.items.empty()) {
             badReads_=0;
             out.accepted=true;
             out.changed=false;
             out.rect=rect;
             out.whiteAtBottom=calibration.whiteAtBottom;
+            out.isReviewMode=reviewMode_||in.uiHintsReview;
             out.source="no piece motion";
             return out;
         }
@@ -412,16 +440,75 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
         }
     }
 
-    if(tracked_ && rec.ok) repairReading(board, rec);
+    if(tracked_ && rec.ok && rec.lowConfidenceCount<=3) repairReading(board, rec);
     bool visual=AdaptiveVision::reliable(rec);
-    if(!visual && tracked_ && rec.ok && rec.avgConfidence>=0.60f && AdaptiveVision::plausible(rec.squares)
-       && samePieces(board.squares, rec.squares)>=62)
-        visual=true;
-    bool start=false,white=calibration.whiteAtBottom;
-    const auto initial=ChessBoard::startPosition().squares;
+    if(!visual && tracked_ && rec.ok && rec.lowConfidenceCount<=3 && rec.avgConfidence>=0.60f && AdaptiveVision::plausible(rec.squares)
+       && samePieces(board.squares, rec.squares)>=62) {
+        bool occluded=false;
+        for(int i=0;i<64;++i) if(rec.squareScores[i]<=0.35f){occluded=true;break;}
+        if(!occluded) visual=true;
+    }
+    bool start=false, white=calibration.whiteAtBottom;
+    bool flippedForStart=false;
+    std::optional<ChessBoard> fastNewGameBoard;
+    const auto startPos=ChessBoard::startPosition();
+    const auto& initial=startPos.squares;
     if(visual) {
-        start=rec.squares==initial;
-        white=calibration.whiteAtBottom;
+        if(rec.squares==initial) {
+            start=true;
+            white=calibration.whiteAtBottom;
+        } else if(rotated180(rec.squares)==initial) {
+            // Game 2 / rematch switched sides (White <-> Black at bottom) while existing templates still read all 32 pieces cleanly.
+            calibration.whiteAtBottom=!calibration.whiteAtBottom;
+            white=calibration.whiteAtBottom;
+            start=true;
+            flippedForStart=true;
+        } else {
+            // Check if a new game already has 1-2 moves played (possibly with flipped orientation)
+            // or if a midgame was joined with inverted board orientation.
+            bool likelyDifferentGame = !tracked_ || samePieces(board.squares, rec.squares) < 48;
+            if(likelyDifferentGame) {
+                auto rot=rotated180(rec.squares);
+                auto dRot=startPos.inferMovesFromObservedGrid(rot, 64);
+                auto dCur=startPos.inferMovesFromObservedGrid(rec.squares, 64);
+                bool rotIsOpening = !dRot.moves.empty() && dRot.matchedSquares==64 && !dRot.ambiguous;
+                bool curIsOpening = !dCur.moves.empty() && dCur.matchedSquares==64 && !dCur.ambiguous;
+                if(rotIsOpening && !curIsOpening) {
+                    auto flippedBuf=std::make_unique<CalibrationData>(calibration);
+                    CalibrationData& flipped=*flippedBuf;
+                    flipped.whiteAtBottom=!flipped.whiteAtBottom;
+                    auto alt=BoardRecognizer::recognizeBoard(im,rect,flipped);
+                    if(AdaptiveVision::reliable(alt)) {
+                        calibration.whiteAtBottom=flipped.whiteAtBottom;
+                        rec=alt;
+                        white=calibration.whiteAtBottom;
+                        ChessBoard nb=startPos;
+                        for(const auto& m:dRot.moves) nb=nb.applyMove(m);
+                        if(nb.squares==rec.squares) {
+                            fastNewGameBoard=nb;
+                            out.newGame=true;
+                        }
+                    }
+                } else if(curIsOpening && tracked_ && samePieces(board.squares, rec.squares) < 48) {
+                    ChessBoard nb=startPos;
+                    for(const auto& m:dCur.moves) nb=nb.applyMove(m);
+                    if(nb.squares==rec.squares) {
+                        fastNewGameBoard=nb;
+                        out.newGame=true;
+                    }
+                } else if(orientationLooksInverted(rec.squares) && !in.hasOrientation) {
+                    auto flippedBuf=std::make_unique<CalibrationData>(calibration);
+                    CalibrationData& flipped=*flippedBuf;
+                    flipped.whiteAtBottom=!flipped.whiteAtBottom;
+                    auto alt=BoardRecognizer::recognizeBoard(im,rect,flipped);
+                    if(AdaptiveVision::reliable(alt) && !orientationLooksInverted(alt.squares)) {
+                        calibration.whiteAtBottom=flipped.whiteAtBottom;
+                        rec=alt;
+                        white=calibration.whiteAtBottom;
+                    }
+                }
+            }
+        }
     } else {
         start=AdaptiveVision::looksLikeStart(im,rect,&white,nullptr,
                                              calibration.calibrated?&calibration:nullptr);
@@ -431,7 +518,7 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
     if(!start&&geometryChanged&&!visual)
         start=AdaptiveVision::looksLikeStart(im,rect,&white);
 
-    if(start&&(!atStart_||force||!calibration.calibrated)) {
+    if(start&&(!atStart_||force||!calibration.calibrated||flippedForStart)) {
         auto freshBuf=std::make_unique<CalibrationData>();
         BoardRecognizer::calibrateFromStartPositionInto(*freshBuf,im,rect,white);
         CalibrationData& fresh=*freshBuf;
@@ -452,6 +539,7 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
 
     std::optional<ChessBoard> selected;
     std::optional<std::array<Piece,64>> arraySquares;
+    matchedHistory_=false;
 
     // Model data has priority. Reject stale data that contradicts a confident visual reading.
     for(const auto& item:in.items) {
@@ -463,7 +551,7 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
         if(visual&&sq!=rec.squares)continue;
         if(item.fullFEN) {
             if(!ChessMoveList::validPosition(item.board))continue;
-            if(out.newGame&&item.board.squares!=initial)continue;
+            if(out.newGame&&rec.squares==initial&&item.board.squares!=initial)continue;
             bool conflict=false;
             if(!visual) {
                 for(const auto& other:in.items) {
@@ -502,7 +590,8 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
             if(fullConflict)return refuse("application model differs from visible board");
         }
         if(visual) {
-            if(out.newGame)selected=ChessBoard::startPosition();
+            if(out.newGame&&rec.squares==initial)selected=startPos;
+            else if(fastNewGameBoard)selected=fastNewGameBoard;
             else selected=resolve(im,rec.squares,in,out);
             out.source="vision";
         } else if(arraySquares) {
@@ -522,13 +611,30 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
 
     if(out.newGame) {
         history_.clear();
+        reviewMode_=in.uiHintsReview;
+        liveForwardMoves_=0;
     } else if(tracked_&&board.squares!=selected->squares) {
-        history_.push_back(board);
-        if(history_.size()>256)history_.erase(history_.begin());
         if(out.moves.empty()&&selected->squares!=out.previous.squares) {
             auto d=out.previous.inferMovesFromObservedGrid(selected->squares,64);
             if(d.matchedSquares==64&&!d.ambiguous)out.moves=d.moves;
         }
+        if(in.uiHintsReview || matchedHistory_) {
+            reviewMode_=true;
+            liveForwardMoves_=0;
+        } else if(!out.moves.empty()) {
+            if(reviewMode_ && ++liveForwardMoves_>=3) {
+                reviewMode_=false;
+            }
+        } else {
+            // Non-sequential jump to a different position mid-session indicates review/analysis/puzzle scrubbing.
+            reviewMode_=true;
+            liveForwardMoves_=0;
+        }
+        history_.push_back(board);
+        if(history_.size()>256)history_.erase(history_.begin());
+    } else if(in.uiHintsReview) {
+        reviewMode_=true;
+        liveForwardMoves_=0;
     }
     board=*selected;
     tracked_=true;
@@ -540,6 +646,7 @@ TrackerResult PositionTracker::process(const RGBImage& im,BoardRect hint,const T
     out.changed=changed;
     out.orientationChanged=oldOrientation!=calibration.whiteAtBottom;
     out.whiteAtBottom=calibration.whiteAtBottom;
+    out.isReviewMode=reviewMode_||in.uiHintsReview;
     return out;
 }
 }

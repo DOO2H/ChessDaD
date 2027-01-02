@@ -46,12 +46,47 @@ jobs:
         run: |
           mkdir -p third_party
           git clone --depth 1 --branch sf_19 https://github.com/official-stockfish/Stockfish.git third_party/stockfish
+          python3 - <<'PY'
+          from pathlib import Path
+          # 1. Disable Stockfish POSIX SHM daemon on iOS (avoids 94MB /tmp files, unix socket server thread, and atexit in host app)
+          shm_p = Path("third_party/stockfish/src/shm.h")
+          shm_s = shm_p.read_text()
+          old_shm = "|| defined(__APPLE__) || defined(__FreeBSD__)"
+          new_shm = "|| (defined(__APPLE__) && !defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)) || defined(__FreeBSD__)"
+          assert old_shm in shm_s, "Expected shm.h guard not found"
+          shm_p.write_text(shm_s.replace(old_shm, new_shm, 1))
+
+          # 2. Name Stockfish search threads and install a 64KB sigaltstack on Apple/iOS for safe diagnostics
+          tn_p = Path("third_party/stockfish/src/thread_native.h")
+          tn_s = tn_p.read_text()
+          old_inc = "#include <pthread.h>"
+          new_inc = "#include <pthread.h>\n    #include <signal.h>"
+          old_run = "auto f = reinterpret_cast<ThreadCallableBase*>(ptr);\n            // Call the function\n            f->run();"
+          new_run = """auto f = reinterpret_cast<ThreadCallableBase*>(ptr);
+            #ifdef __APPLE__
+            pthread_setname_np("com.doo2h.chessdad.sf");
+            void* altMem = std::malloc(64 * 1024);
+            if (altMem) {
+                stack_t ss{};
+                ss.ss_sp = altMem;
+                ss.ss_size = 64 * 1024;
+                ss.ss_flags = 0;
+                if (sigaltstack(&ss, nullptr) != 0) std::free(altMem);
+            }
+            #endif
+            // Call the function
+            f->run();"""
+          assert old_inc in tn_s and old_run in tn_s, "Expected thread_native.h pattern not found"
+          tn_s = tn_s.replace(old_inc, new_inc, 1).replace(old_run, new_run, 1)
+          tn_p.write_text(tn_s)
+          print("Patched Stockfish 19 shm.h (iOS local memory) and thread_native.h (named thread + sigaltstack)")
+          PY
           mkdir -p "layout/Library/Application Support/ChessDaD"
           curl -fSL -o "layout/Library/Application Support/ChessDaD/nn-1a298aa575a0.nnue" \
             "https://data.stockfishchess.org/nn/nn-1a298aa575a0.nnue"
           echo "1a298aa575a085434d29027978dc36867fe9c5bcea9376654b7a8eba1e52dfc2  layout/Library/Application Support/ChessDaD/nn-1a298aa575a0.nnue" | sha256sum -c -
 
-      - name: Build Stockfish 19 Static Library for iOS (arm64 + arm64e, NEON + DotProd)
+      - name: Build Stockfish 19 Static Library for iOS (arm64 + arm64e, NEON)
         run: |
           set -e
           TOOLCHAIN_BIN="/opt/theos/toolchain/linux/iphone/bin"
@@ -70,12 +105,13 @@ jobs:
             echo "==> Compiling Stockfish 19 ($ARCH)..."
             TARGET_TRIPLE="${ARCH}-apple-ios15.0"
             # Keep native Apple arm64e PAC ABI (do NOT pass -march=armv8.2-a which strips armv8.3-a pauth!)
+            # Use -O2 -fno-strict-aliasing to prevent experimental LLVM -O3 pointer/vector miscompiles on iOS.
             # Hide all Stockfish symbols so dyld NEVER coalesces weak templates with a host app's own Stockfish (e.g. Chess.com).
             SIMD_FLAGS="-DUSE_NEON=8 -DUSE_POPCNT"
             rm -f "/tmp/chessdad-build-failed-$ARCH"
             for f in $SF_FILES; do
               { "$CXX_BIN" -target "$TARGET_TRIPLE" -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 \
-                -std=c++17 -O3 -DNDEBUG -DIS_64BIT $SIMD_FLAGS \
+                -std=c++17 -O2 -fno-strict-aliasing -DNDEBUG -DIS_64BIT $SIMD_FLAGS \
                 -DNNUE_EMBEDDING_OFF -fno-exceptions -fPIC \
                 -fvisibility=hidden -fvisibility-inlines-hidden \
                 -I"$SF_SRC" -c "$SF_SRC/$f" -o "$OUT_DIR/$ARCH/$f.o"; } || touch "/tmp/chessdad-build-failed-$ARCH" &

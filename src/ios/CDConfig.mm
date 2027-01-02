@@ -35,14 +35,20 @@ static NSString *const kCDLocalDefaultsKey = @"com.doo2h.chessdad.localPrefs";
     self.preset               = CDEnginePresetBalanced;
     self.trainingElo          = 1600;
     self.skillLevel           = 20;
-    self.threads              = 2;  // A15 2 P-cores
-    self.hashMB               = 16; // Jetsam-safe
+    self.threads              = 2;  // A15 2 Avalanche P-cores
+    self.hashMB               = 32; // Balanced for 6 GB RAM (auto-clamped on lower-RAM devices)
     self.moveTimeMs           = 1000;
     self.maxDepth             = 0;
     self.multiPV              = 3;
     self.showEvalBar          = YES;
     self.showPVPreview        = YES;
     self.showExplanationPanel = YES;
+    self.showThreatArrow      = YES;
+    self.showHangingPieces    = YES;
+    self.showMoveQuality      = YES;
+    self.smartFadeOnTouch     = YES;
+    self.ponderOnOpponentTurn = YES;
+    self.arrowOpacity         = 0.92;
     self.blunderSensitivity   = CDBlunderSensitivityNormal;
     self.arrowStyle           = CDArrowStyleClassic;
     self.theme                = CDThemeStyleMidnight;
@@ -130,13 +136,19 @@ static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
         if (d[@"trainingElo"])          self.trainingElo          = MAX(1320, MIN(3190, [d[@"trainingElo"] integerValue]));
         if (d[@"skillLevel"])           self.skillLevel           = MAX(0, MIN(20, [d[@"skillLevel"] integerValue]));
         if (d[@"threads"])              self.threads              = MAX(1, MIN(3, [d[@"threads"] integerValue]));
-        if (d[@"hashMB"])               self.hashMB               = MAX(16, MIN(64, [d[@"hashMB"] integerValue]));
+        if (d[@"hashMB"])               self.hashMB               = MAX(16, MIN(128, [d[@"hashMB"] integerValue]));
         if (d[@"moveTimeMs"])           self.moveTimeMs           = MAX(100, MIN(10000, [d[@"moveTimeMs"] integerValue]));
         if (d[@"maxDepth"])             self.maxDepth             = MAX(0, MIN(40, [d[@"maxDepth"] integerValue]));
         if (d[@"multiPV"])              self.multiPV              = MAX(1, MIN(3, [d[@"multiPV"] integerValue]));
         if (d[@"showEvalBar"])          self.showEvalBar          = [d[@"showEvalBar"] boolValue];
         if (d[@"showPVPreview"])        self.showPVPreview        = [d[@"showPVPreview"] boolValue];
         if (d[@"showExplanationPanel"]) self.showExplanationPanel = [d[@"showExplanationPanel"] boolValue];
+        if (d[@"showThreatArrow"])      self.showThreatArrow      = [d[@"showThreatArrow"] boolValue];
+        if (d[@"showHangingPieces"])    self.showHangingPieces    = [d[@"showHangingPieces"] boolValue];
+        if (d[@"showMoveQuality"])      self.showMoveQuality      = [d[@"showMoveQuality"] boolValue];
+        if (d[@"smartFadeOnTouch"])     self.smartFadeOnTouch     = [d[@"smartFadeOnTouch"] boolValue];
+        if (d[@"ponderOnOpponentTurn"]) self.ponderOnOpponentTurn = [d[@"ponderOnOpponentTurn"] boolValue];
+        if (d[@"arrowOpacity"])         self.arrowOpacity         = MAX(0.35, MIN(1.0, [d[@"arrowOpacity"] doubleValue]));
         if (d[@"blunderSensitivity"])   self.blunderSensitivity   = (CDBlunderSensitivity)MAX(0, MIN(3, [d[@"blunderSensitivity"] integerValue]));
         if (d[@"arrowStyle"])           self.arrowStyle           = (CDArrowStyle)MAX(0, MIN(2, [d[@"arrowStyle"] integerValue]));
         if (d[@"theme"])                self.theme                = (CDThemeStyle)MAX(0, MIN(2, [d[@"theme"] integerValue]));
@@ -168,6 +180,12 @@ static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
             @"showEvalBar": @(self.showEvalBar),
             @"showPVPreview": @(self.showPVPreview),
             @"showExplanationPanel": @(self.showExplanationPanel),
+            @"showThreatArrow": @(self.showThreatArrow),
+            @"showHangingPieces": @(self.showHangingPieces),
+            @"showMoveQuality": @(self.showMoveQuality),
+            @"smartFadeOnTouch": @(self.smartFadeOnTouch),
+            @"ponderOnOpponentTurn": @(self.ponderOnOpponentTurn),
+            @"arrowOpacity": @(self.arrowOpacity),
             @"blunderSensitivity": @(self.blunderSensitivity),
             @"arrowStyle": @(self.arrowStyle),
             @"theme": @(self.theme),
@@ -231,7 +249,7 @@ static NSDictionary *CDReadPlistSafe(NSString *path, NSTimeInterval *mtimeOut) {
         }
         // Respect user-selected engine parameters across all presets.
         cfg.threads = (int)MAX(1, MIN(3, self.threads));
-        cfg.hashMB  = (int)MAX(16, MIN(64, self.hashMB));
+        cfg.hashMB  = (int)MAX(16, MIN(128, self.hashMB));
         cfg.multiPV = (int)MAX(1, MIN(3, self.multiPV));
         if (self.preset == CDEnginePresetTrainingElo) {
             cfg.limitStrength = true;

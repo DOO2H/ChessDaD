@@ -9,9 +9,13 @@ using namespace chessdad;
 
 @interface CDBoardGraphicsView : UIView {
 @public
-    AnalysisResult  _analysis;
-    ChessBoard      _board;
-    BOOL            _hasAnalysis;
+    AnalysisResult    _analysis;
+    ChessBoard        _board;
+    BOOL              _hasAnalysis;
+    Move              _threatMove;
+    BOOL              _hasThreat;
+    MoveQualityBadge  _qualityBadge;
+    BOOL              _hasQualityBadge;
 }
 @property (nonatomic, assign) CGRect boardFrame;
 @property (nonatomic, strong) CDConfig *config;
@@ -25,6 +29,8 @@ using namespace chessdad;
         self.userInteractionEnabled = NO;
         self.contentMode = UIViewContentModeRedraw;
         _hasAnalysis = NO;
+        _hasThreat = NO;
+        _hasQualityBadge = NO;
     }
     return self;
 }
@@ -144,7 +150,8 @@ using namespace chessdad;
 }
 
 - (void)drawMove:(const Move &)mv onBoard:(const ChessBoard &)board rank:(int)rank showRankBadge:(BOOL)showBadge isPVPreview:(BOOL)isPV ctx:(CGContextRef)ctx {
-    CGFloat baseAlpha = isPV ? 0.36 : (rank == 1 ? 0.94 : (rank == 2 ? 0.68 : 0.48));
+    CGFloat userOpacity = self.config ? MAX(0.35, MIN(1.0, self.config.arrowOpacity)) : 0.92;
+    CGFloat baseAlpha = (isPV ? 0.36 : (rank == 1 ? 0.96 : (rank == 2 ? 0.72 : 0.52))) * userOpacity;
     UIColor *strokeCol = [self colorForRank:rank alpha:baseAlpha];
     CGFloat sqSize = self.boardFrame.size.width / 8.0;
     CDArrowStyle style = self.config ? self.config.arrowStyle : CDArrowStyleClassic;
@@ -413,8 +420,113 @@ using namespace chessdad;
            withAttributes:attrs];
 }
 
+- (void)drawHangingPieces:(CGContextRef)ctx {
+    if (!self.config || !self.config.showHangingPieces) return;
+    auto hanging = _board.findHangingPieces();
+    if (hanging.empty()) return;
+    Color myColor = self.config.whiteAtBottom ? Color::White : Color::Black;
+    CGFloat sqSize = self.boardFrame.size.width / 8.0;
+    CGFloat cornerLen = MAX(5.0, sqSize * 0.24);
+    for (const auto &hp : hanging) {
+        if (hp.square < 0 || hp.square >= 64) continue;
+        CGRect r = CGRectInset([self rectForSquare:hp.square], 2.5, 2.5);
+        BOOL isMine = (hp.color == myColor);
+        // Crimson corner brackets for our piece in danger; amber-gold for enemy undefended target
+        UIColor *col = isMine
+            ? [UIColor colorWithRed:1.0 green:0.20 blue:0.24 alpha:0.90]
+            : [UIColor colorWithRed:1.0 green:0.68 blue:0.14 alpha:0.86];
+        CGContextSaveGState(ctx);
+        CGContextSetStrokeColorWithColor(ctx, col.CGColor);
+        CGContextSetLineWidth(ctx, isMine ? 2.4 : 2.0);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        CGFloat x0 = CGRectGetMinX(r), y0 = CGRectGetMinY(r);
+        CGFloat x1 = CGRectGetMaxX(r), y1 = CGRectGetMaxY(r);
+        // 4 subtle corner L-brackets (never obscures the piece silhouette)
+        CGContextMoveToPoint(ctx, x0, y0 + cornerLen); CGContextAddLineToPoint(ctx, x0, y0); CGContextAddLineToPoint(ctx, x0 + cornerLen, y0);
+        CGContextMoveToPoint(ctx, x1 - cornerLen, y0); CGContextAddLineToPoint(ctx, x1, y0); CGContextAddLineToPoint(ctx, x1, y0 + cornerLen);
+        CGContextMoveToPoint(ctx, x0, y1 - cornerLen); CGContextAddLineToPoint(ctx, x0, y1); CGContextAddLineToPoint(ctx, x0 + cornerLen, y1);
+        CGContextMoveToPoint(ctx, x1 - cornerLen, y1); CGContextAddLineToPoint(ctx, x1, y1); CGContextAddLineToPoint(ctx, x1, y1 - cornerLen);
+        CGContextStrokePath(ctx);
+        CGContextRestoreGState(ctx);
+    }
+}
+
+- (void)drawThreatArrow:(CGContextRef)ctx {
+    if (!self.config || !self.config.showThreatArrow || !_hasThreat || !_threatMove.isValid()) return;
+    CGFloat userOpacity = MAX(0.35, MIN(1.0, self.config.arrowOpacity));
+    UIColor *threatCol = [UIColor colorWithRed:0.98 green:0.20 blue:0.26 alpha:0.86 * userOpacity];
+    CGFloat sqSize = self.boardFrame.size.width / 8.0;
+    CGPoint pFrom = [self centerForSquare:_threatMove.from];
+    CGPoint pTo   = [self centerForSquare:_threatMove.to];
+    CGFloat angle = atan2(pTo.y - pFrom.y, pTo.x - pFrom.x);
+    CGFloat headLen = sqSize * 0.32;
+    CGFloat lineW = sqSize * 0.115;
+    CGPoint pStart = CGPointMake(pFrom.x + sqSize * 0.16 * cos(angle), pFrom.y + sqSize * 0.16 * sin(angle));
+    CGPoint pEnd   = CGPointMake(pTo.x - headLen * 0.72 * cos(angle), pTo.y - headLen * 0.72 * sin(angle));
+
+    CGFloat dash[] = {7.0, 5.0};
+    CGContextSaveGState(ctx);
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:0.04 alpha:0.50 * userOpacity].CGColor);
+    CGContextSetLineWidth(ctx, lineW + 2.8);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineDash(ctx, 0, dash, 2);
+    CGContextMoveToPoint(ctx, pStart.x, pStart.y);
+    CGContextAddLineToPoint(ctx, pEnd.x, pEnd.y);
+    CGContextStrokePath(ctx);
+
+    CGContextSetStrokeColorWithColor(ctx, threatCol.CGColor);
+    CGContextSetLineWidth(ctx, lineW);
+    CGContextMoveToPoint(ctx, pStart.x, pStart.y);
+    CGContextAddLineToPoint(ctx, pEnd.x, pEnd.y);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+
+    [self drawDualArrowheadAt:pTo angle:angle headLen:headLen fillColor:threatCol borderAlpha:0.48 * userOpacity ctx:ctx];
+}
+
+- (void)drawMoveQualityBadge:(CGContextRef)ctx {
+    if (!self.config || !self.config.showMoveQuality || !_hasQualityBadge) return;
+    if (_qualityBadge.quality == MoveQuality::None || _qualityBadge.toSquare < 0 || _qualityBadge.toSquare >= 64) return;
+    CGRect sqRect = [self rectForSquare:_qualityBadge.toSquare];
+    CGFloat sqSize = self.boardFrame.size.width / 8.0;
+    CGFloat r = MAX(8.5, MIN(12.5, sqSize * 0.22));
+    CGPoint c = CGPointMake(CGRectGetMaxX(sqRect) - r * 0.78, CGRectGetMinY(sqRect) + r * 0.78);
+    CGRect circle = CGRectMake(c.x - r, c.y - r, r * 2.0, r * 2.0);
+
+    UIColor *bg = nil;
+    switch (_qualityBadge.quality) {
+        case MoveQuality::Best:
+            bg = [UIColor colorWithRed:0.12 green:0.78 blue:0.44 alpha:0.96]; break;
+        case MoveQuality::Great:
+            bg = [UIColor colorWithRed:0.16 green:0.72 blue:0.86 alpha:0.96]; break;
+        case MoveQuality::Inaccuracy:
+            bg = [UIColor colorWithRed:0.92 green:0.74 blue:0.12 alpha:0.96]; break;
+        case MoveQuality::Mistake:
+            bg = [UIColor colorWithRed:0.95 green:0.50 blue:0.10 alpha:0.96]; break;
+        case MoveQuality::Blunder:
+        default:
+            bg = [UIColor colorWithRed:0.90 green:0.16 blue:0.20 alpha:0.97]; break;
+    }
+
+    CGContextSaveGState(ctx);
+    CGContextSetFillColorWithColor(ctx, bg.CGColor);
+    CGContextFillEllipseInRect(ctx, circle);
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.90].CGColor);
+    CGContextSetLineWidth(ctx, 1.4);
+    CGContextStrokeEllipseInRect(ctx, CGRectInset(circle, 0.7, 0.7));
+
+    NSString *sym = [NSString stringWithUTF8String:_qualityBadge.symbol.c_str()] ?: @"!";
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [UIFont systemFontOfSize:MAX(9.5, r * 1.05) weight:UIFontWeightHeavy],
+        NSForegroundColorAttributeName: [UIColor whiteColor]
+    };
+    CGSize ts = [sym sizeWithAttributes:attrs];
+    [sym drawAtPoint:CGPointMake(c.x - ts.width / 2.0, c.y - ts.height / 2.0) withAttributes:attrs];
+    CGContextRestoreGState(ctx);
+}
+
 - (void)drawRect:(CGRect)rect {
-    if (!_hasAnalysis || !self.config || !self.config.enabled) return;
+    if ((!_hasAnalysis && !_hasQualityBadge) || !self.config || !self.config.enabled) return;
     if (CGRectIsEmpty(self.boardFrame) || CGRectIsNull(self.boardFrame)) return;
     if (!std::isfinite(self.boardFrame.origin.x) || !std::isfinite(self.boardFrame.origin.y) ||
         !std::isfinite(self.boardFrame.size.width) || !std::isfinite(self.boardFrame.size.height) ||
@@ -424,54 +536,59 @@ using namespace chessdad;
     try {
     @try {
 
-    [self drawEvalBar:ctx];
+    if (_hasAnalysis) {
+        [self drawEvalBar:ctx];
+        [self drawHangingPieces:ctx];
+        [self drawThreatArrow:ctx];
 
-    // Best line last, so the yellow arrow is painted on top. Rank follows the score,
-    // not the order Stockfish happened to emit.
-    int maxLines = (int)MIN((NSInteger)_analysis.lines.size(), MAX(1, self.config.multiPV));
-    int order[5];
-    int n = MIN(maxLines, 5);
-    for (int i = 0; i < n; ++i) order[i] = i;
-    for (int i = 1; i < n; ++i) {
-        int key = order[i];
-        int j = i - 1;
-        auto better = [&](int a, int b) {
-            const PVLine &A = _analysis.lines[a];
-            const PVLine &B = _analysis.lines[b];
-            int sa = A.normalizedCp();
-            int sb = B.normalizedCp();
-            return sa > sb;
-        };
-        while (j >= 0 && better(key, order[j])) {
-            order[j + 1] = order[j];
-            --j;
+        // Best line last, so the yellow arrow is painted on top. Rank follows the score,
+        // not the order Stockfish happened to emit.
+        int maxLines = (int)MIN((NSInteger)_analysis.lines.size(), MAX(1, self.config.multiPV));
+        int order[5];
+        int n = MIN(maxLines, 5);
+        for (int i = 0; i < n; ++i) order[i] = i;
+        for (int i = 1; i < n; ++i) {
+            int key = order[i];
+            int j = i - 1;
+            auto better = [&](int a, int b) {
+                const PVLine &A = _analysis.lines[a];
+                const PVLine &B = _analysis.lines[b];
+                int sa = A.normalizedCp();
+                int sb = B.normalizedCp();
+                return sa > sb;
+            };
+            while (j >= 0 && better(key, order[j])) {
+                order[j + 1] = order[j];
+                --j;
+            }
+            order[j + 1] = key;
         }
-        order[j + 1] = key;
-    }
-    BOOL showBadges = (n >= 2);
-    for (int draw = n - 1; draw >= 0; --draw) {
-        int rank = draw + 1;
-        const PVLine &line = _analysis.lines[order[draw]];
-        if (line.uciMoves.empty()) continue;
-        auto mv = _board.parseUCI(line.uciMoves[0]);
-        if (!mv) continue;
-        [self drawMove:*mv onBoard:_board rank:rank showRankBadge:showBadges isPVPreview:NO ctx:ctx];
-    }
+        BOOL showBadges = (n >= 2);
+        for (int draw = n - 1; draw >= 0; --draw) {
+            int rank = draw + 1;
+            const PVLine &line = _analysis.lines[order[draw]];
+            if (line.uciMoves.empty()) continue;
+            auto mv = _board.parseUCI(line.uciMoves[0]);
+            if (!mv) continue;
+            [self drawMove:*mv onBoard:_board rank:rank showRankBadge:showBadges isPVPreview:NO ctx:ctx];
+        }
 
-    // Optional PV preview: next 2 plies of best line as subtle dashed arrows
-    if (self.config.showPVPreview && !_analysis.lines.empty() && _analysis.lines[0].uciMoves.size() >= 2) {
-        ChessBoard sim = _board;
-        auto m0 = sim.parseUCI(_analysis.lines[0].uciMoves[0]);
-        if (m0) {
-            sim = sim.applyMove(*m0);
-            for (size_t k = 1; k < _analysis.lines[0].uciMoves.size() && k <= 2; ++k) {
-                auto mk = sim.parseUCI(_analysis.lines[0].uciMoves[k]);
-                if (!mk) break;
-                [self drawMove:*mk onBoard:sim rank:2 showRankBadge:NO isPVPreview:YES ctx:ctx];
-                sim = sim.applyMove(*mk);
+        // Optional PV preview: next 2 plies of best line as subtle dashed arrows
+        if (self.config.showPVPreview && !_analysis.lines.empty() && _analysis.lines[0].uciMoves.size() >= 2) {
+            ChessBoard sim = _board;
+            auto m0 = sim.parseUCI(_analysis.lines[0].uciMoves[0]);
+            if (m0) {
+                sim = sim.applyMove(*m0);
+                for (size_t k = 1; k < _analysis.lines[0].uciMoves.size() && k <= 2; ++k) {
+                    auto mk = sim.parseUCI(_analysis.lines[0].uciMoves[k]);
+                    if (!mk) break;
+                    [self drawMove:*mk onBoard:sim rank:2 showRankBadge:NO isPVPreview:YES ctx:ctx];
+                    sim = sim.applyMove(*mk);
+                }
             }
         }
     }
+    [self drawMoveQualityBadge:ctx];
     } @catch (NSException *e) {
         (void)e;
     }
@@ -486,7 +603,10 @@ using namespace chessdad;
 @interface CDOverlayWindow ()
 @property (nonatomic, strong) CDBoardGraphicsView *boardView;
 @property (nonatomic, strong) UIButton *floatingButton;
+@property (nonatomic, strong) UIView *floatingStatusDot;
 @property (nonatomic, strong) UIVisualEffectView *menuCard;
+@property (nonatomic, strong) UIScrollView *menuScrollView;
+@property (nonatomic, assign) CGFloat menuContentHeight;
 @property (nonatomic, strong) UIVisualEffectView *explainPanel;
 @property (nonatomic, strong) UIView *explainAccentBar;
 @property (nonatomic, strong) UILabel *explainHeaderLabel;
@@ -501,14 +621,27 @@ using namespace chessdad;
 @property (nonatomic, strong) CDConfig *currentConfig;
 // Live menu controls
 @property (nonatomic, strong) UISwitch *enableSwitch;
+@property (nonatomic, strong) UILabel *menuStatusLabel;
+@property (nonatomic, strong) UIButton *showHintsButton;
+@property (nonatomic, strong) UIButton *copyFENButton;
+@property (nonatomic, strong) UIButton *copyPGNButton;
+@property (nonatomic, strong) UILabel *quickTipLabel;
+@property (nonatomic, strong) UIButton *profileBlitzBtn;
+@property (nonatomic, strong) UIButton *profileRapidBtn;
+@property (nonatomic, strong) UIButton *profileCoachBtn;
 @property (nonatomic, strong) UISegmentedControl *presetSeg;
 @property (nonatomic, strong) UISlider *eloSlider;
 @property (nonatomic, strong) UILabel *eloValueLabel;
+@property (nonatomic, strong) UISlider *opacitySlider;
+@property (nonatomic, strong) UILabel *opacityValueLabel;
 @property (nonatomic, strong) UISegmentedControl *multiPVSeg;
 @property (nonatomic, strong) UISegmentedControl *hintSideSeg;
 @property (nonatomic, strong) UISegmentedControl *blunderSeg;
 @property (nonatomic, strong) UISwitch *explainSwitch;
 @property (nonatomic, strong) UISwitch *pvPreviewSwitch;
+@property (nonatomic, strong) UISwitch *evalBarSwitch;
+@property (nonatomic, strong) UISwitch *threatSwitch;
+@property (nonatomic, strong) UISwitch *hangingSwitch;
 @property (nonatomic, strong) UISegmentedControl *arrowStyleSeg;
 @property (nonatomic, strong) UILabel *menuTitleLabel;
 @property (nonatomic, strong) UILabel *presetLabel;
@@ -517,6 +650,9 @@ using namespace chessdad;
 @property (nonatomic, strong) UILabel *blunderTitleLabel;
 @property (nonatomic, strong) UILabel *explainToggleLabel;
 @property (nonatomic, strong) UILabel *pvToggleLabel;
+@property (nonatomic, strong) UILabel *evalBarToggleLabel;
+@property (nonatomic, strong) UILabel *threatToggleLabel;
+@property (nonatomic, strong) UILabel *hangingToggleLabel;
 @property (nonatomic, strong) UIButton *orientButton;
 @property (nonatomic, strong) UIButton *calibrateButton;
 @property (nonatomic, strong) UIButton *resyncButton;
@@ -600,29 +736,92 @@ using namespace chessdad;
 }
 
 - (void)setupFloatingButton {
-    CGFloat sz = 46.0;
+    CGFloat sz = 48.0;
     CGFloat x = (self.currentConfig.floatingButtonX >= 0) ? self.currentConfig.floatingButtonX : (self.bounds.size.width - sz - 10.0);
     CGFloat y = (self.currentConfig.floatingButtonY >= 0) ? self.currentConfig.floatingButtonY : 92.0;
 
     self.floatingButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.floatingButton.frame = CGRectMake(x, y, sz, sz);
     self.floatingButton.layer.cornerRadius = sz / 2.0;
-    self.floatingButton.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.15 alpha:0.92];
-    self.floatingButton.layer.borderWidth = 1.6;
+    self.floatingButton.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.15 alpha:0.94];
+    self.floatingButton.layer.borderWidth = 1.8;
     self.floatingButton.layer.borderColor = [UIColor colorWithRed:0.16 green:0.86 blue:0.66 alpha:0.95].CGColor;
     self.floatingButton.layer.shadowColor = [UIColor blackColor].CGColor;
-    self.floatingButton.layer.shadowOpacity = 0.45;
-    self.floatingButton.layer.shadowRadius = 6.0;
+    self.floatingButton.layer.shadowOpacity = 0.48;
+    self.floatingButton.layer.shadowRadius = 7.0;
     self.floatingButton.layer.shadowOffset = CGSizeMake(0, 2);
-    self.floatingButton.alpha = 0.52;
+    self.floatingButton.alpha = 0.62;
     [self.floatingButton setTitle:@"♞" forState:UIControlStateNormal];
     self.floatingButton.titleLabel.font = [UIFont systemFontOfSize:24.0 weight:UIFontWeightBold];
     [self.floatingButton setTitleColor:[UIColor colorWithRed:0.16 green:0.86 blue:0.66 alpha:1.0] forState:UIControlStateNormal];
 
+    // Live status dot (top-right): green = active hints, amber = review mode, gray = standby
+    CGFloat dotSz = 11.0;
+    self.floatingStatusDot = [[UIView alloc] initWithFrame:CGRectMake(sz - dotSz - 1.0, 1.0, dotSz, dotSz)];
+    self.floatingStatusDot.layer.cornerRadius = dotSz / 2.0;
+    self.floatingStatusDot.layer.borderWidth = 1.8;
+    self.floatingStatusDot.layer.borderColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.14 alpha:1.0].CGColor;
+    self.floatingStatusDot.backgroundColor = [UIColor colorWithWhite:0.55 alpha:0.9];
+    self.floatingStatusDot.userInteractionEnabled = NO;
+    [self.floatingButton addSubview:self.floatingStatusDot];
+
     [self.floatingButton addTarget:self action:@selector(toggleMenu:) forControlEvents:UIControlEventTouchUpInside];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleButtonPan:)];
     [self.floatingButton addGestureRecognizer:pan];
+
+    // Long-press (0.38s) directly restores/refreshes hints without opening the menu
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleButtonLongPress:)];
+    lp.minimumPressDuration = 0.38;
+    [self.floatingButton addGestureRecognizer:lp];
+
     [self.rootViewController.view addSubview:self.floatingButton];
+}
+
+- (void)updateFloatingStatusDot {
+    if (!self.floatingStatusDot) return;
+    if (self.reviewMode) {
+        self.floatingStatusDot.backgroundColor = [UIColor colorWithRed:0.98 green:0.74 blue:0.18 alpha:1.0];
+    } else if (self.hintsActive) {
+        self.floatingStatusDot.backgroundColor = [UIColor colorWithRed:0.18 green:0.92 blue:0.52 alpha:1.0];
+    } else {
+        self.floatingStatusDot.backgroundColor = [UIColor colorWithWhite:0.58 alpha:0.9];
+    }
+    [self updateMenuStatusLabel];
+}
+
+- (void)setReviewMode:(BOOL)reviewMode {
+    if (_reviewMode == reviewMode) return;
+    _reviewMode = reviewMode;
+    self.lastRenderKey = nil;
+    [self updateFloatingStatusDot];
+}
+
+- (void)setHintsActive:(BOOL)hintsActive {
+    if (_hintsActive == hintsActive) return;
+    _hintsActive = hintsActive;
+    [self updateFloatingStatusDot];
+}
+
+- (void)handleButtonLongPress:(UILongPressGestureRecognizer *)lp {
+    if (lp.state != UIGestureRecognizerStateBegan) return;
+    @try {
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [gen impactOccurred];
+        [UIView animateWithDuration:0.12 animations:^{
+            self.floatingButton.transform = CGAffineTransformMakeScale(1.16, 1.16);
+            self.floatingButton.alpha = 1.0;
+        } completion:^(BOOL finished) {
+            [UIView animateWithDuration:0.20 animations:^{
+                self.floatingButton.transform = CGAffineTransformIdentity;
+                self.floatingButton.alpha = self.menuCard.hidden ? 0.62 : 0.96;
+            }];
+        }];
+        if ([self.actionDelegate respondsToSelector:@selector(overlayDidRequestShowHints)]) {
+            [self.actionDelegate overlayDidRequestShowHints];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] handleButtonLongPress exception guarded: %@", e);
+    }
 }
 
 - (void)handleButtonPan:(UIPanGestureRecognizer *)pan {
@@ -660,7 +859,7 @@ using namespace chessdad;
             }
             [UIView animateWithDuration:0.25 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.4 options:0 animations:^{
                 self.floatingButton.center = CGPointMake(snapX, snapY);
-                self.floatingButton.alpha = 0.52;
+                self.floatingButton.alpha = 0.62;
             } completion:^(BOOL finished) {
                 @try {
                     if (self.currentConfig) {
@@ -785,178 +984,336 @@ using namespace chessdad;
 }
 
 - (void)setupLiveMenuCard {
-    CGFloat cardW = MIN(348.0, self.bounds.size.width - 24.0);
-    CGFloat cardH = 472.0;
+    CGFloat cardW = MIN(356.0, self.bounds.size.width - 24.0);
     UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
     self.menuCard = [[UIVisualEffectView alloc] initWithEffect:blur];
-    self.menuCard.frame = CGRectMake((self.bounds.size.width - cardW) / 2.0,
-                                     MAX(44.0, (self.bounds.size.height - cardH) / 2.0),
-                                     cardW, cardH);
-    self.menuCard.layer.cornerRadius = 20.0;
+    self.menuCard.layer.cornerRadius = 22.0;
     self.menuCard.clipsToBounds = YES;
     self.menuCard.layer.borderWidth = 1.0;
-    self.menuCard.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    self.menuCard.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
     self.menuCard.hidden = YES;
 
-    UIView *cv = self.menuCard.contentView;
+    self.menuScrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    self.menuScrollView.showsVerticalScrollIndicator = NO;
+    self.menuScrollView.alwaysBounceVertical = NO;
+    [self.menuCard.contentView addSubview:self.menuScrollView];
+
+    UIView *cv = self.menuScrollView;
     BOOL ar = (self.currentConfig.language == 0);
     self.localizedMenuLang = self.currentConfig.language;
-    CGFloat y = 12.0;
+    CGFloat y = 14.0;
 
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 80, 26)];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 84, 24)];
     title.text = ar ? @"♞ ChessDaD — تحكم مباشر" : @"♞ ChessDaD — Live Controls";
     title.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightBold];
     title.textColor = [UIColor whiteColor];
     [cv addSubview:title];
     self.menuTitleLabel = title;
 
-    self.enableSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(cardW - 64, y - 2, 50, 30)];
+    self.enableSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(cardW - 66, y - 3, 50, 30)];
     self.enableSwitch.onTintColor = [UIColor colorWithRed:0.16 green:0.86 blue:0.66 alpha:1.0];
     [self.enableSwitch addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
     [cv addSubview:self.enableSwitch];
+    y += 26.0;
+
+    // Live / Review + Detected Bottom Side + Thermal HUD status pill
+    self.menuStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 18)];
+    self.menuStatusLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    self.menuStatusLabel.textColor = [UIColor colorWithRed:0.24 green:0.92 blue:0.68 alpha:1.0];
+    self.menuStatusLabel.adjustsFontSizeToFitWidth = YES;
+    self.menuStatusLabel.minimumScaleFactor = 0.80;
+    [cv addSubview:self.menuStatusLabel];
+    y += 22.0;
+
+    // Prominent Show / Refresh Hints button + Quick Copy FEN / PGN pills
+    UIButton *showBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    showBtn.frame = CGRectMake(16, y, cardW - 32, 36);
+    showBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.86 blue:0.66 alpha:0.92];
+    showBtn.layer.cornerRadius = 11.0;
+    [showBtn setTitle:ar ? @"⚡ إظهار / تحديث التلميحات" : @"⚡ Show / Refresh Hints" forState:UIControlStateNormal];
+    [showBtn setTitleColor:[UIColor colorWithRed:0.04 green:0.07 blue:0.10 alpha:1.0] forState:UIControlStateNormal];
+    showBtn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightBold];
+    [showBtn addTarget:self action:@selector(onShowHintsTap) forControlEvents:UIControlEventTouchUpInside];
+    [cv addSubview:showBtn];
+    self.showHintsButton = showBtn;
+    y += 40.0;
+
+    CGFloat copyW = (cardW - 38.0) / 2.0;
+    self.copyFENButton = [self makeActionButton:ar ? @"📋 نسخ FEN" : @"📋 Copy FEN" frame:CGRectMake(16, y, copyW, 30) action:@selector(onCopyFENTap)];
+    self.copyPGNButton = [self makeActionButton:ar ? @"📜 نسخ PGN" : @"📜 Copy PGN" frame:CGRectMake(22 + copyW, y, copyW, 30) action:@selector(onCopyPGNTap)];
+    [cv addSubview:self.copyFENButton];
+    [cv addSubview:self.copyPGNButton];
+    y += 33.0;
+
+    self.quickTipLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 13)];
+    self.quickTipLabel.text = ar ? @"تلميح: اضغط مطوّلاً على زر ♞ لإظهار التلميحات فوراً" : @"Tip: long-press ♞ anytime to restore hints";
+    self.quickTipLabel.font = [UIFont systemFontOfSize:9.8 weight:UIFontWeightMedium];
+    self.quickTipLabel.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+    self.quickTipLabel.textAlignment = NSTextAlignmentCenter;
+    [cv addSubview:self.quickTipLabel];
+    y += 17.0;
+
+    // One-tap Quick Profiles row (Blitz / Rapid / Coach)
+    CGFloat profW = (cardW - 44.0) / 3.0;
+    self.profileBlitzBtn = [self makeActionButton:ar ? @"⚡ بليتز" : @"⚡ Blitz" frame:CGRectMake(16, y, profW, 28) action:@selector(onProfileBlitzTap)];
+    self.profileRapidBtn = [self makeActionButton:ar ? @"🎯 رابيد" : @"🎯 Rapid" frame:CGRectMake(22 + profW, y, profW, 28) action:@selector(onProfileRapidTap)];
+    self.profileCoachBtn = [self makeActionButton:ar ? @"🎓 تدريب" : @"🎓 Coach" frame:CGRectMake(28 + profW * 2, y, profW, 28) action:@selector(onProfileCoachTap)];
+    [cv addSubview:self.profileBlitzBtn];
+    [cv addSubview:self.profileRapidBtn];
+    [cv addSubview:self.profileCoachBtn];
     y += 34.0;
 
     // Preset
-    UILabel *pLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 16)];
+    UILabel *pLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 15)];
     pLbl.text = ar ? @"وضع القوة والدقة:" : @"Strength & Accuracy Preset:";
-    pLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    pLbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
     pLbl.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
     [cv addSubview:pLbl];
     self.presetLabel = pLbl;
-    y += 18.0;
+    y += 17.0;
 
     self.presetSeg = [[UISegmentedControl alloc] initWithItems:ar
         ? @[@"متوازن", @"سريع", @"أقصى دقة", @"تدريب"]
         : @[@"Balanced", @"Fast", @"Max Acc", @"Train"]];
-    self.presetSeg.frame = CGRectMake(16, y, cardW - 32, 28);
+    self.presetSeg.frame = CGRectMake(16, y, cardW - 32, 27);
     [self.presetSeg addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
     [cv addSubview:self.presetSeg];
-    y += 34.0;
+    y += 32.0;
 
-    // Training Elo slider
-    self.eloValueLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 16)];
-    self.eloValueLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+    // Training Elo slider (preview label live while dragging, commit engine config on touch-up)
+    self.eloValueLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 15)];
+    self.eloValueLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
     self.eloValueLabel.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
     [cv addSubview:self.eloValueLabel];
-    y += 16.0;
+    y += 15.0;
 
-    self.eloSlider = [[UISlider alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 24)];
+    self.eloSlider = [[UISlider alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 22)];
     self.eloSlider.minimumValue = 1320;
     self.eloSlider.maximumValue = 3190;
     self.eloSlider.minimumTrackTintColor = [UIColor colorWithRed:0.16 green:0.86 blue:0.66 alpha:1.0];
-    [self.eloSlider addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.eloSlider addTarget:self action:@selector(eloSliderPreviewChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.eloSlider addTarget:self action:@selector(menuControlChanged:)
+             forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
     [cv addSubview:self.eloSlider];
-    y += 30.0;
+    y += 28.0;
+
+    // Arrow Opacity slider (instant live visual preview — never restarts Stockfish)
+    self.opacityValueLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 15)];
+    self.opacityValueLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
+    self.opacityValueLabel.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
+    [cv addSubview:self.opacityValueLabel];
+    y += 15.0;
+
+    self.opacitySlider = [[UISlider alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 22)];
+    self.opacitySlider.minimumValue = 0.35;
+    self.opacitySlider.maximumValue = 1.00;
+    self.opacitySlider.minimumTrackTintColor = [UIColor colorWithRed:0.16 green:0.86 blue:0.66 alpha:1.0];
+    [self.opacitySlider addTarget:self action:@selector(opacitySliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.opacitySlider addTarget:self action:@selector(opacitySliderCommitted:)
+                 forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
+    [cv addSubview:self.opacitySlider];
+    y += 28.0;
 
     // MultiPV lines
-    UILabel *mLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 16)];
+    UILabel *mLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 15)];
     mLbl.text = ar ? @"عدد النقلات المقترحة (MultiPV):" : @"Suggested Lines (MultiPV):";
-    mLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    mLbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
     mLbl.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
     [cv addSubview:mLbl];
     self.multiPVLabel = mLbl;
-    y += 18.0;
+    y += 17.0;
 
     self.multiPVSeg = [[UISegmentedControl alloc] initWithItems:@[@"1", @"2", @"3"]];
-    self.multiPVSeg.frame = CGRectMake(16, y, cardW - 32, 27);
+    self.multiPVSeg.frame = CGRectMake(16, y, cardW - 32, 26);
     [self.multiPVSeg addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
     [cv addSubview:self.multiPVSeg];
-    y += 33.0;
+    y += 31.0;
 
     // Hint Side (Both / My Side / White / Black)
-    UILabel *hLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 16)];
+    UILabel *hLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 15)];
     hLbl.text = ar ? @"جهة التلميحات:" : @"Hint Side:";
-    hLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    hLbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
     hLbl.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
     [cv addSubview:hLbl];
     self.hintSideLabel = hLbl;
-    y += 18.0;
+    y += 17.0;
 
     self.hintSideSeg = [[UISegmentedControl alloc] initWithItems:ar
         ? @[@"الكل", @"جهتي", @"الأبيض", @"الأسود"]
         : @[@"Both", @"My Side", @"White", @"Black"]];
-    self.hintSideSeg.frame = CGRectMake(16, y, cardW - 32, 27);
+    self.hintSideSeg.frame = CGRectMake(16, y, cardW - 32, 26);
     [self.hintSideSeg addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
     [cv addSubview:self.hintSideSeg];
-    y += 33.0;
+    y += 31.0;
 
     // Blunder sensitivity
-    UILabel *bLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 16)];
+    UILabel *bLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y, cardW - 32, 15)];
     bLbl.text = ar ? @"حساسية تحذير الأخطاء:" : @"Pre-Move Blunder Warning:";
-    bLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    bLbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
     bLbl.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
     [cv addSubview:bLbl];
     self.blunderTitleLabel = bLbl;
-    y += 18.0;
+    y += 17.0;
 
     self.blunderSeg = [[UISegmentedControl alloc] initWithItems:ar
         ? @[@"إيقاف", @"صارم", @"عادي", @"فادح"]
         : @[@"Off", @"Strict", @"Normal", @"Blunder"]];
-    self.blunderSeg.frame = CGRectMake(16, y, cardW - 32, 27);
+    self.blunderSeg.frame = CGRectMake(16, y, cardW - 32, 26);
     [self.blunderSeg addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
     [cv addSubview:self.blunderSeg];
-    y += 33.0;
+    y += 31.0;
 
     // Arrow style
     self.arrowStyleSeg = [[UISegmentedControl alloc] initWithItems:ar
         ? @[@"كلاسيكي", @"نيون", @"بسيط"]
         : @[@"Classic", @"Neon", @"Minimal"]];
-    self.arrowStyleSeg.frame = CGRectMake(16, y, cardW - 32, 27);
+    self.arrowStyleSeg.frame = CGRectMake(16, y, cardW - 32, 26);
     [self.arrowStyleSeg addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
     [cv addSubview:self.arrowStyleSeg];
-    y += 34.0;
+    y += 32.0;
 
-    // Explanation panel + PV preview switches
-    UILabel *exLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y + 4, 108, 22)];
+    // Visual toggle switches row 1: Explain Panel + PV Preview
+    CGFloat halfW = (cardW - 32.0) / 2.0;
+    UILabel *exLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y + 4, halfW - 50, 20)];
     exLbl.text = ar ? @"لوحة الشرح" : @"Explain Panel";
-    exLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium];
+    exLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
     exLbl.textColor = [UIColor whiteColor];
     [cv addSubview:exLbl];
     self.explainToggleLabel = exLbl;
 
-    self.explainSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(116, y, 50, 30)];
-    self.explainSwitch.transform = CGAffineTransformMakeScale(0.80, 0.80);
+    self.explainSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(16 + halfW - 52, y, 50, 30)];
+    self.explainSwitch.transform = CGAffineTransformMakeScale(0.76, 0.76);
     [self.explainSwitch addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
     [cv addSubview:self.explainSwitch];
 
-    UILabel *pvLbl = [[UILabel alloc] initWithFrame:CGRectMake(176, y + 4, 100, 22)];
+    UILabel *pvLbl = [[UILabel alloc] initWithFrame:CGRectMake(16 + halfW + 4, y + 4, halfW - 54, 20)];
     pvLbl.text = ar ? @"مسار PV" : @"PV Preview";
-    pvLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium];
+    pvLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
     pvLbl.textColor = [UIColor whiteColor];
     [cv addSubview:pvLbl];
     self.pvToggleLabel = pvLbl;
 
-    self.pvPreviewSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(cardW - 60, y, 50, 30)];
-    self.pvPreviewSwitch.transform = CGAffineTransformMakeScale(0.80, 0.80);
+    self.pvPreviewSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(cardW - 62, y, 50, 30)];
+    self.pvPreviewSwitch.transform = CGAffineTransformMakeScale(0.76, 0.76);
     [self.pvPreviewSwitch addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
     [cv addSubview:self.pvPreviewSwitch];
-    y += 38.0;
+    y += 30.0;
 
-    // Action buttons row
+    // Visual toggle switches row 2: Threat Arrow + Hanging Pieces
+    UILabel *thLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y + 4, halfW - 50, 20)];
+    thLbl.text = ar ? @"سهم التهديد" : @"Threat Arrow";
+    thLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+    thLbl.textColor = [UIColor whiteColor];
+    [cv addSubview:thLbl];
+    self.threatToggleLabel = thLbl;
+
+    self.threatSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(16 + halfW - 52, y, 50, 30)];
+    self.threatSwitch.transform = CGAffineTransformMakeScale(0.76, 0.76);
+    [self.threatSwitch addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
+    [cv addSubview:self.threatSwitch];
+
+    UILabel *hgLbl = [[UILabel alloc] initWithFrame:CGRectMake(16 + halfW + 4, y + 4, halfW - 54, 20)];
+    hgLbl.text = ar ? @"قطع معلّقة" : @"Hanging Pieces";
+    hgLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+    hgLbl.textColor = [UIColor whiteColor];
+    [cv addSubview:hgLbl];
+    self.hangingToggleLabel = hgLbl;
+
+    self.hangingSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(cardW - 62, y, 50, 30)];
+    self.hangingSwitch.transform = CGAffineTransformMakeScale(0.76, 0.76);
+    [self.hangingSwitch addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
+    [cv addSubview:self.hangingSwitch];
+    y += 30.0;
+
+    // Visual toggle row 3: Eval Bar
+    UILabel *ebLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, y + 4, cardW - 92, 20)];
+    ebLbl.text = ar ? @"شريط التقييم (Eval Bar)" : @"Evaluation Bar";
+    ebLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+    ebLbl.textColor = [UIColor whiteColor];
+    [cv addSubview:ebLbl];
+    self.evalBarToggleLabel = ebLbl;
+
+    self.evalBarSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(cardW - 62, y, 50, 30)];
+    self.evalBarSwitch.transform = CGAffineTransformMakeScale(0.76, 0.76);
+    [self.evalBarSwitch addTarget:self action:@selector(menuControlChanged:) forControlEvents:UIControlEventValueChanged];
+    [cv addSubview:self.evalBarSwitch];
+    y += 34.0;
+
+    // Action buttons row: Flip Side / Calibrate / Re-sync
     CGFloat btnW = (cardW - 44.0) / 3.0;
-    UIButton *orientBtn = [self makeActionButton:ar ? @"تبديل اللون" : @"White/Black" frame:CGRectMake(16, y, btnW, 34) action:@selector(onOrientTap)];
-    UIButton *calBtn    = [self makeActionButton:ar ? @"معايرة" : @"Calibrate"       frame:CGRectMake(22 + btnW, y, btnW, 34) action:@selector(onCalibrateTap)];
-    UIButton *syncBtn   = [self makeActionButton:ar ? @"مزامنة" : @"Re-sync"         frame:CGRectMake(28 + btnW * 2, y, btnW, 34) action:@selector(onResyncTap)];
+    UIButton *orientBtn = [self makeActionButton:ar ? @"تبديل الجهة ♔/♚" : @"Flip ♔/♚" frame:CGRectMake(16, y, btnW, 35) action:@selector(onOrientTap)];
+    UIButton *calBtn    = [self makeActionButton:ar ? @"معايرة" : @"Calibrate"         frame:CGRectMake(22 + btnW, y, btnW, 35) action:@selector(onCalibrateTap)];
+    UIButton *syncBtn   = [self makeActionButton:ar ? @"مزامنة" : @"Re-sync"           frame:CGRectMake(28 + btnW * 2, y, btnW, 35) action:@selector(onResyncTap)];
     self.orientButton = orientBtn;
     self.calibrateButton = calBtn;
     self.resyncButton = syncBtn;
     [cv addSubview:orientBtn];
     [cv addSubview:calBtn];
     [cv addSubview:syncBtn];
+    y += 49.0;
 
+    self.menuContentHeight = y;
+    [self layoutMenuCard];
+    [self updateMenuStatusLabel];
     [self.rootViewController.view addSubview:self.menuCard];
+}
+
+- (void)layoutMenuCard {
+    if (!self.menuCard || !self.menuScrollView) return;
+    UIEdgeInsets insets = self.safeAreaInsets;
+    CGFloat cardW = MIN(356.0, self.bounds.size.width - 24.0);
+    CGFloat availH = MAX(300.0, self.bounds.size.height - insets.top - insets.bottom - 36.0);
+    CGFloat cardH = MIN(self.menuContentHeight, availH);
+    CGFloat cardY = MAX(insets.top + 14.0, (self.bounds.size.height - cardH) / 2.0);
+    self.menuCard.frame = CGRectMake((self.bounds.size.width - cardW) / 2.0, cardY, cardW, cardH);
+    self.menuScrollView.frame = self.menuCard.bounds;
+    self.menuScrollView.contentSize = CGSizeMake(cardW, self.menuContentHeight);
+}
+
+- (void)updateMenuStatusLabel {
+    if (!self.menuStatusLabel) return;
+    CDConfig *cfg = self.currentConfig ?: [CDConfig sharedConfig];
+    BOOL ar = (!cfg || cfg.language == 0);
+    BOOL wab = (!cfg || cfg.whiteAtBottom);
+    NSString *modeStr = self.reviewMode
+        ? (ar ? @"↺ مراجعة" : @"↺ Review")
+        : (self.hintsActive
+            ? (ar ? @"● مباشر" : @"● Live")
+            : (ar ? @"○ انتظار" : @"○ Standby"));
+    NSString *sideStr = wab
+        ? (ar ? @"جهتي: أبيض ♔" : @"Side: White ♔")
+        : (ar ? @"جهتي: أسود ♚" : @"Side: Black ♚");
+    NSProcessInfoThermalState th = NSProcessInfo.processInfo.thermalState;
+    NSString *thStr = @"";
+    if (th == NSProcessInfoThermalStateCritical) {
+        thStr = ar ? @"  •  🔥 حار جداً" : @"  •  🔥 Hot";
+    } else if (th == NSProcessInfoThermalStateSerious) {
+        thStr = ar ? @"  •  🌡️ دافئ" : @"  •  🌡️ Warm";
+    }
+    self.menuStatusLabel.text = [NSString stringWithFormat:@"%@  •  %@%@", modeStr, sideStr, thStr];
+    if (th >= NSProcessInfoThermalStateSerious) {
+        self.menuStatusLabel.textColor = [UIColor colorWithRed:1.0 green:0.46 blue:0.24 alpha:1.0];
+    } else if (self.reviewMode) {
+        self.menuStatusLabel.textColor = [UIColor colorWithRed:0.98 green:0.76 blue:0.22 alpha:1.0];
+    } else if (self.hintsActive) {
+        self.menuStatusLabel.textColor = [UIColor colorWithRed:0.22 green:0.94 blue:0.62 alpha:1.0];
+    } else {
+        self.menuStatusLabel.textColor = [UIColor colorWithWhite:0.76 alpha:1.0];
+    }
 }
 
 - (UIButton *)makeActionButton:(NSString *)title frame:(CGRect)frame action:(SEL)sel {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     b.frame = frame;
     b.backgroundColor = [UIColor colorWithRed:0.16 green:0.86 blue:0.66 alpha:0.22];
-    b.layer.cornerRadius = 9.0;
+    b.layer.cornerRadius = 10.0;
     b.layer.borderWidth = 1.0;
     b.layer.borderColor = [UIColor colorWithRed:0.16 green:0.86 blue:0.66 alpha:0.65].CGColor;
     [b setTitle:title forState:UIControlStateNormal];
     [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    b.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.titleLabel.minimumScaleFactor = 0.80;
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return b;
 }
@@ -979,6 +1336,7 @@ using namespace chessdad;
             return;
         }
         if (willShow) {
+            [self layoutMenuCard];
             [self syncMenuFromConfig:self.currentConfig];
             self.menuCard.alpha = 0.0;
             self.menuCard.transform = CGAffineTransformMakeScale(0.92, 0.92);
@@ -992,7 +1350,7 @@ using namespace chessdad;
         } else {
             [UIView animateWithDuration:0.18 animations:^{
                 self.menuCard.alpha = 0.0;
-                self.floatingButton.alpha = 0.52;
+                self.floatingButton.alpha = 0.62;
             } completion:^(BOOL finished) {
                 self.menuCard.hidden = YES;
                 self.menuDismissing = NO;
@@ -1008,6 +1366,13 @@ using namespace chessdad;
     self.localizedMenuLang = lang;
     BOOL ar = (lang == 0);
     self.menuTitleLabel.text = ar ? @"♞ ChessDaD — تحكم مباشر" : @"♞ ChessDaD — Live Controls";
+    [self.showHintsButton setTitle:ar ? @"⚡ إظهار / تحديث التلميحات" : @"⚡ Show / Refresh Hints" forState:UIControlStateNormal];
+    [self.copyFENButton setTitle:ar ? @"📋 نسخ FEN" : @"📋 Copy FEN" forState:UIControlStateNormal];
+    [self.copyPGNButton setTitle:ar ? @"📜 نسخ PGN" : @"📜 Copy PGN" forState:UIControlStateNormal];
+    self.quickTipLabel.text = ar ? @"تلميح: اضغط مطوّلاً على زر ♞ لإظهار التلميحات فوراً" : @"Tip: long-press ♞ anytime to restore hints";
+    [self.profileBlitzBtn setTitle:ar ? @"⚡ بليتز" : @"⚡ Blitz" forState:UIControlStateNormal];
+    [self.profileRapidBtn setTitle:ar ? @"🎯 رابيد" : @"🎯 Rapid" forState:UIControlStateNormal];
+    [self.profileCoachBtn setTitle:ar ? @"🎓 تدريب" : @"🎓 Coach" forState:UIControlStateNormal];
     self.presetLabel.text = ar ? @"وضع القوة والدقة:" : @"Strength & Accuracy Preset:";
     NSArray<NSString *> *presets = ar ? @[@"متوازن", @"سريع", @"أقصى دقة", @"تدريب"] : @[@"Balanced", @"Fast", @"Max Acc", @"Train"];
     for (NSUInteger i = 0; i < presets.count && i < self.presetSeg.numberOfSegments; ++i) {
@@ -1030,9 +1395,13 @@ using namespace chessdad;
     }
     self.explainToggleLabel.text = ar ? @"لوحة الشرح" : @"Explain Panel";
     self.pvToggleLabel.text = ar ? @"مسار PV" : @"PV Preview";
-    [self.orientButton setTitle:ar ? @"تبديل اللون" : @"White/Black" forState:UIControlStateNormal];
+    self.threatToggleLabel.text = ar ? @"سهم التهديد" : @"Threat Arrow";
+    self.hangingToggleLabel.text = ar ? @"قطع معلّقة" : @"Hanging Pieces";
+    self.evalBarToggleLabel.text = ar ? @"شريط التقييم (Eval Bar)" : @"Evaluation Bar";
+    [self.orientButton setTitle:ar ? @"تبديل الجهة ♔/♚" : @"Flip ♔/♚" forState:UIControlStateNormal];
     [self.calibrateButton setTitle:ar ? @"معايرة" : @"Calibrate" forState:UIControlStateNormal];
     [self.resyncButton setTitle:ar ? @"مزامنة" : @"Re-sync" forState:UIControlStateNormal];
+    [self updateMenuStatusLabel];
 }
 
 - (void)syncMenuFromConfig:(CDConfig *)cfg {
@@ -1051,15 +1420,132 @@ using namespace chessdad;
                   : [NSString stringWithFormat:@"Training Strength (Elo): %ld", (long)cfg.trainingElo])
             : (ar ? [NSString stringWithFormat:@"مستوى التدريب (Elo): %ld (فعّل «تدريب»)", (long)cfg.trainingElo]
                   : [NSString stringWithFormat:@"Training Strength (Elo): %ld (select Train)", (long)cfg.trainingElo]);
+        CGFloat op = MAX(0.35, MIN(1.0, cfg.arrowOpacity));
+        self.opacitySlider.value = (float)op;
+        self.opacityValueLabel.text = ar
+            ? [NSString stringWithFormat:@"شفافية الأسهم: %d%%", (int)round(op * 100.0)]
+            : [NSString stringWithFormat:@"Arrow Opacity: %d%%", (int)round(op * 100.0)];
         self.multiPVSeg.selectedSegmentIndex = MAX(0, MIN(2, cfg.multiPV - 1));
         self.hintSideSeg.selectedSegmentIndex = MAX(0, MIN(3, (NSInteger)cfg.hintSide));
         self.blunderSeg.selectedSegmentIndex = MAX(0, MIN(3, (NSInteger)cfg.blunderSensitivity));
         self.arrowStyleSeg.selectedSegmentIndex = MAX(0, MIN(2, (NSInteger)cfg.arrowStyle));
         self.explainSwitch.on = cfg.showExplanationPanel;
         self.pvPreviewSwitch.on = cfg.showPVPreview;
+        self.threatSwitch.on = cfg.showThreatArrow;
+        self.hangingSwitch.on = cfg.showHangingPieces;
+        self.evalBarSwitch.on = cfg.showEvalBar;
+        [self updateMenuStatusLabel];
     } @catch (NSException *e) {
         NSLog(@"[ChessDaD] syncMenuFromConfig exception guarded: %@", e);
     }
+}
+
+- (void)eloSliderPreviewChanged:(UISlider *)slider {
+    @try {
+        CDConfig *cfg = self.currentConfig ?: [CDConfig sharedConfig];
+        BOOL ar = (!cfg || cfg.language == 0);
+        NSInteger elo = MAX(1320, MIN(3190, (NSInteger)round(slider.value / 50.0) * 50));
+        self.eloValueLabel.text = ar
+            ? [NSString stringWithFormat:@"مستوى التدريب (Elo): %ld", (long)elo]
+            : [NSString stringWithFormat:@"Training Strength (Elo): %ld", (long)elo];
+    } @catch (NSException *e) {
+        (void)e;
+    }
+}
+
+- (void)opacitySliderChanged:(UISlider *)slider {
+    @try {
+        CDConfig *cfg = self.currentConfig ?: [CDConfig sharedConfig];
+        if (!cfg) return;
+        CGFloat op = MAX(0.35, MIN(1.0, (CGFloat)slider.value));
+        cfg.arrowOpacity = op;
+        BOOL ar = (cfg.language == 0);
+        self.opacityValueLabel.text = ar
+            ? [NSString stringWithFormat:@"شفافية الأسهم: %d%%", (int)round(op * 100.0)]
+            : [NSString stringWithFormat:@"Arrow Opacity: %d%%", (int)round(op * 100.0)];
+        self.lastRenderKey = nil;
+        [self.boardView setNeedsDisplay];
+    } @catch (NSException *e) { (void)e; }
+}
+
+- (void)opacitySliderCommitted:(UISlider *)slider {
+    @try {
+        CDConfig *cfg = self.currentConfig ?: [CDConfig sharedConfig];
+        if (!cfg) return;
+        cfg.arrowOpacity = MAX(0.35, MIN(1.0, (CGFloat)slider.value));
+        [cfg save];
+    } @catch (NSException *e) { (void)e; }
+}
+
+- (void)applyQuickProfile:(NSInteger)profile {
+    @try {
+        CDConfig *cfg = self.currentConfig ?: [CDConfig sharedConfig];
+        if (!cfg) return;
+        BOOL ar = (cfg.language == 0);
+        NSString *toast = nil;
+        if (profile == 0) {
+            // Blitz: ultra-fast 400ms, 1 crisp arrow, minimal distraction
+            cfg.preset = CDEnginePresetFast;
+            cfg.multiPV = 1;
+            cfg.showThreatArrow = NO;
+            cfg.showPVPreview = NO;
+            cfg.showHangingPieces = YES;
+            cfg.blunderSensitivity = CDBlunderSensitivityBlunderOnly;
+            toast = ar ? @"⚡ تم تفعيل وضع بليتز السريع" : @"⚡ Blitz profile activated";
+        } else if (profile == 1) {
+            // Rapid: deep MultiPV 3 + Threat Arrow + Hanging Pieces + Eval Bar
+            cfg.preset = CDEnginePresetBalanced;
+            cfg.multiPV = 3;
+            cfg.showThreatArrow = YES;
+            cfg.showPVPreview = YES;
+            cfg.showHangingPieces = YES;
+            cfg.showEvalBar = YES;
+            cfg.showExplanationPanel = YES;
+            cfg.blunderSensitivity = CDBlunderSensitivityNormal;
+            toast = ar ? @"🎯 تم تفعيل وضع رابيد المتكامل" : @"🎯 Rapid Pro profile activated";
+        } else {
+            // Coach: Training Elo + Strict Blunder Warnings + Full Explanation
+            cfg.preset = CDEnginePresetTrainingElo;
+            cfg.multiPV = 2;
+            cfg.showThreatArrow = YES;
+            cfg.showHangingPieces = YES;
+            cfg.showExplanationPanel = YES;
+            cfg.blunderSensitivity = CDBlunderSensitivityStrict;
+            toast = ar ? @"🎓 تم تفعيل وضع التدريب التعليمي" : @"🎓 Coach training profile activated";
+        }
+        [cfg save];
+        self.lastRenderKey = nil;
+        [self syncMenuFromConfig:cfg];
+        [self applyConfig:cfg];
+        if ([self.actionDelegate respondsToSelector:@selector(overlayDidChangeConfig:)]) {
+            [self.actionDelegate overlayDidChangeConfig:cfg];
+        }
+        if (toast.length) [self showStatusToast:toast];
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] applyQuickProfile exception guarded: %@", e);
+    }
+}
+
+- (void)onProfileBlitzTap { [self applyQuickProfile:0]; }
+- (void)onProfileRapidTap { [self applyQuickProfile:1]; }
+- (void)onProfileCoachTap { [self applyQuickProfile:2]; }
+
+- (void)onCopyFENTap {
+    @try {
+        [self toggleMenu:nil];
+        if ([self.actionDelegate respondsToSelector:@selector(overlayDidRequestCopyFEN)]) {
+            [self.actionDelegate overlayDidRequestCopyFEN];
+        }
+    } @catch (NSException *e) { (void)e; }
+}
+
+- (void)onCopyPGNTap {
+    @try {
+        [self toggleMenu:nil];
+        if ([self.actionDelegate respondsToSelector:@selector(overlayDidRequestCopyPGN)]) {
+            [self.actionDelegate overlayDidRequestCopyPGN];
+        }
+    } @catch (NSException *e) { (void)e; }
 }
 
 - (void)menuControlChanged:(id)sender {
@@ -1075,6 +1561,9 @@ using namespace chessdad;
         cfg.arrowStyle           = (CDArrowStyle)MAX(0, MIN(2, self.arrowStyleSeg.selectedSegmentIndex));
         cfg.showExplanationPanel = self.explainSwitch.on;
         cfg.showPVPreview        = self.pvPreviewSwitch.on;
+        cfg.showThreatArrow      = self.threatSwitch.on;
+        cfg.showHangingPieces    = self.hangingSwitch.on;
+        cfg.showEvalBar          = self.evalBarSwitch.on;
         [cfg save];
         self.lastRenderKey = nil;
         [self syncMenuFromConfig:cfg];
@@ -1087,19 +1576,34 @@ using namespace chessdad;
     }
 }
 
+- (void)onShowHintsTap {
+    @try {
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [gen impactOccurred];
+        [self toggleMenu:nil];
+        if ([self.actionDelegate respondsToSelector:@selector(overlayDidRequestShowHints)]) {
+            [self.actionDelegate overlayDidRequestShowHints];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[ChessDaD] onShowHintsTap exception guarded: %@", e);
+    }
+}
+
 - (void)onOrientTap {
     @try {
         if (!self.currentConfig || !self.currentConfig.enabled) return;
         self.currentConfig.whiteAtBottom = !self.currentConfig.whiteAtBottom;
         [self.currentConfig save];
         self.lastRenderKey = nil;
+        [self updateMenuStatusLabel];
+        [self toggleMenu:nil];
         if ([self.actionDelegate respondsToSelector:@selector(overlayDidToggleOrientation:)]) {
             [self.actionDelegate overlayDidToggleOrientation:self.currentConfig.whiteAtBottom];
         }
         BOOL ar = (self.currentConfig.language == 0);
         [self showStatusToast:self.currentConfig.whiteAtBottom
-            ? (ar ? @"أنت تلعب بالأبيض ♔" : @"Playing as White ♔")
-            : (ar ? @"أنت تلعب بالأسود ♚" : @"Playing as Black ♚")];
+            ? (ar ? @"جهتي: الأبيض ♔ — جاري التحديث..." : @"My Side: White ♔ — refreshing...")
+            : (ar ? @"جهتي: الأسود ♚ — جاري التحديث..." : @"My Side: Black ♚ — refreshing...")];
     } @catch (NSException *e) {
         NSLog(@"[ChessDaD] onOrientTap exception guarded: %@", e);
     }
@@ -1191,11 +1695,30 @@ using namespace chessdad;
         self.explainHeaderLabel.textColor = accent;
         self.menuCard.layer.borderColor = cardBorder.CGColor;
         self.enableSwitch.onTintColor = accent;
+        self.explainSwitch.onTintColor = accent;
+        self.pvPreviewSwitch.onTintColor = accent;
+        self.threatSwitch.onTintColor = accent;
+        self.hangingSwitch.onTintColor = accent;
+        self.evalBarSwitch.onTintColor = accent;
         self.eloSlider.minimumTrackTintColor = accent;
+        self.opacitySlider.minimumTrackTintColor = accent;
+        self.showHintsButton.backgroundColor = accent;
+        UIColor *btnBg = [accent colorWithAlphaComponent:0.20];
+        UIColor *btnBorder = [accent colorWithAlphaComponent:0.58];
+        NSArray<UIButton *> *styledBtns = @[
+            self.copyFENButton ?: [UIButton new], self.copyPGNButton ?: [UIButton new],
+            self.profileBlitzBtn ?: [UIButton new], self.profileRapidBtn ?: [UIButton new], self.profileCoachBtn ?: [UIButton new],
+            self.orientButton ?: [UIButton new], self.calibrateButton ?: [UIButton new], self.resyncButton ?: [UIButton new]
+        ];
+        for (UIButton *b in styledBtns) {
+            b.backgroundColor = btnBg;
+            b.layer.borderColor = btnBorder.CGColor;
+        }
         self.floatingButton.layer.borderColor = accent.CGColor;
         [self.floatingButton setTitleColor:accent forState:UIControlStateNormal];
 
         [self localizeMenuForLanguage:config.language];
+        [self updateMenuStatusLabel];
         BOOL ar = (config.language == 0);
         NSTextAlignment align = ar ? NSTextAlignmentRight : NSTextAlignmentLeft;
         UISemanticContentAttribute sem = ar ? UISemanticContentAttributeForceRightToLeft : UISemanticContentAttributeForceLeftToRight;
@@ -1204,6 +1727,7 @@ using namespace chessdad;
         self.explainPanel.semanticContentAttribute = sem;
         self.menuCard.semanticContentAttribute = sem;
         [self layoutExplainPanel];
+        [self layoutMenuCard];
         [self.boardView setNeedsDisplay];
     } @catch (NSException *e) {
         NSLog(@"[ChessDaD] applyConfig exception guarded: %@", e);
@@ -1226,12 +1750,14 @@ using namespace chessdad;
     if (!sorted.lines.empty()) sorted.bestMoveUCI = sorted.lines[0].bestMove();
 
     // Build deduplication signature including all visual config flags so settings changes always repaint.
-    NSMutableString *sig = [NSMutableString stringWithFormat:@"%s|d%d|m%ld|t%ld|a%ld|w%d|e%d|p%d|l%ld|x%d|pp%ld|hs%ld",
+    NSMutableString *sig = [NSMutableString stringWithFormat:@"%s|d%d|m%ld|t%ld|a%ld|w%d|e%d|p%d|l%ld|x%d|pp%ld|hs%ld|rv%d|th%d|hg%d|op%d",
                             sorted.fen.c_str(), sorted.depth, (long)config.multiPV,
                             (long)config.theme, (long)config.arrowStyle,
                             config.whiteAtBottom ? 1 : 0, config.showEvalBar ? 1 : 0, config.showPVPreview ? 1 : 0,
                             (long)config.language, config.showExplanationPanel ? 1 : 0,
-                            (long)config.panelPosition, (long)config.hintSide];
+                            (long)config.panelPosition, (long)config.hintSide,
+                            self.reviewMode ? 1 : 0, config.showThreatArrow ? 1 : 0, config.showHangingPieces ? 1 : 0,
+                            (int)round(config.arrowOpacity * 100.0)];
     int maxL = (int)MIN((NSInteger)sorted.lines.size(), MAX(1, config.multiPV));
     for (int i = 0; i < maxL; ++i) {
         const PVLine &l = sorted.lines[i];
@@ -1264,10 +1790,15 @@ using namespace chessdad;
             : [NSString stringWithFormat:@"%+.1f", l.scoreCp / 100.0];
         [chips addObject:[NSString stringWithFormat:@"#%d %@ (%@)", i + 1, san, scoreStr]];
     }
-    NSString *header = [chips componentsJoinedByString:@"  •  "];
+    BOOL ar = (config.language == 0);
+    NSString *modeTag = self.reviewMode ? (ar ? @"[مراجعة] " : @"[Review] ") : @"";
+    NSString *header = [modeTag stringByAppendingString:[chips componentsJoinedByString:@"  •  "]];
     if (sorted.depth > 0) {
         header = [header stringByAppendingFormat:@"   [d%d]", sorted.depth];
     }
+    self.explainAccentBar.backgroundColor = self.reviewMode
+        ? [UIColor colorWithRed:0.98 green:0.74 blue:0.18 alpha:0.95]
+        : [self.boardView accentColor:0.95];
     self.explainHeaderLabel.text = header;
 
     std::string body = explanation.formatSummary([config toCoreLanguage]);
@@ -1339,11 +1870,54 @@ using namespace chessdad;
     } completion:nil];
 }
 
+- (void)updateThreatMove:(const Move &)threatMove forBoard:(const ChessBoard &)board {
+    if (!threatMove.isValid()) {
+        [self clearThreatMove];
+        return;
+    }
+    self.boardView->_threatMove = threatMove;
+    self.boardView->_hasThreat = YES;
+    [self.boardView setNeedsDisplay];
+}
+
+- (void)clearThreatMove {
+    if (!self.boardView->_hasThreat) return;
+    self.boardView->_hasThreat = NO;
+    [self.boardView setNeedsDisplay];
+}
+
+- (void)showMoveQualityBadge:(const MoveQualityBadge &)badge {
+    if (badge.quality == MoveQuality::None || badge.toSquare < 0 || badge.toSquare >= 64) {
+        [self clearMoveQualityBadge];
+        return;
+    }
+    self.boardView->_qualityBadge = badge;
+    self.boardView->_hasQualityBadge = YES;
+    [self.boardView setNeedsDisplay];
+}
+
+- (void)clearMoveQualityBadge {
+    if (!self.boardView->_hasQualityBadge) return;
+    self.boardView->_hasQualityBadge = NO;
+    [self.boardView setNeedsDisplay];
+}
+
+- (void)setBoardOverlayFaded:(BOOL)faded {
+    CGFloat target = faded ? 0.24 : 1.0;
+    if (fabs(self.boardView.alpha - target) < 0.02) return;
+    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.boardView.alpha = target;
+    } completion:nil];
+}
+
 - (void)clearBoardOverlay {
     self.waitingMode = NO;
     self.lastRenderKey = nil;
     self.boardView->_hasAnalysis = NO;
+    self.boardView->_hasThreat = NO;
+    self.boardView->_hasQualityBadge = NO;
     self.boardView->_analysis = AnalysisResult{};
+    self.boardView.alpha = 1.0;
     [self.boardView setNeedsDisplay];
     self.explainPanel.hidden = YES;
     [self hideBlunderWarning];

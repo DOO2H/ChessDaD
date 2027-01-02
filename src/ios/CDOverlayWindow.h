@@ -14,12 +14,17 @@ NS_ASSUME_NONNULL_BEGIN
 @optional
 - (void)overlayDidTapFloatingButton;
 - (void)overlayDidTapFloatingButton:(BOOL)openingMenu;
+- (void)overlayDidRequestShowHints;
+- (void)overlayDidRequestCopyFEN;
+- (void)overlayDidRequestCopyPGN;
 @end
 
 @interface CDOverlayWindow : UIWindow
 
 @property (nonatomic, weak, nullable) id<CDOverlayActionDelegate> actionDelegate;
 @property (nonatomic, assign) CGRect boardFrame;
+@property (nonatomic, assign) BOOL reviewMode;
+@property (nonatomic, assign) BOOL hintsActive;
 
 - (instancetype)initWithWindowScene:(nullable UIWindowScene *)scene;
 
@@ -27,6 +32,12 @@ NS_ASSUME_NONNULL_BEGIN
                  board:(const chessdad::ChessBoard &)board
            explanation:(const chessdad::MoveExplanation &)explanation
                 config:(CDConfig *)config;
+
+- (void)updateThreatMove:(const chessdad::Move &)threatMove forBoard:(const chessdad::ChessBoard &)board;
+- (void)clearThreatMove;
+- (void)showMoveQualityBadge:(const chessdad::MoveQualityBadge &)badge;
+- (void)clearMoveQualityBadge;
+- (void)setBoardOverlayFaded:(BOOL)faded;
 
 - (void)showWaitingForTurn:(BOOL)whiteToMove config:(CDConfig *)config;
 - (void)showBlunderWarning:(const chessdad::BlunderWarning &)warning config:(CDConfig *)config;

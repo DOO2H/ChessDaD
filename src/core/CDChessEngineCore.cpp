@@ -489,20 +489,38 @@ ChessBoard::DiffMatch ChessBoard::inferMovesFromObservedGrid(const std::array<Pi
         return best;
     }
 
-    // Try 2-ply (e.g., player moved + fast AI replied between snapshots)
+    // Try 2-ply (e.g., player moved + fast AI/opponent replied between snapshots).
+    // For any valid 2-ply sequence (m1, m2), squares[m1.from] MUST differ from observed[m1.from]
+    // (m1 vacates m1.from, and even if m2 lands on m1.from it is the opposite color).
+    // Filtering by changed origin/destination squares finds 100% of 2-ply replies in microseconds.
     int best2Score = -1;
     std::vector<Move> best2Moves;
-    // 2-ply is only for a move plus a fast reply between snapshots.
-    // An unbounded nested legal-move search stalls the vision thread, so the
-    // arrows stop updating until it finishes.
-    int outer = 0;
+    std::vector<Move> cand1;
+    cand1.reserve(legal1.size());
     for (const auto& m1 : legal1) {
-        if (++outer > 8) break;
+        if (squares[m1.from] != observed[m1.from]) {
+            cand1.push_back(m1);
+        }
+    }
+    if (cand1.empty() && minMatchedSquares < 64) {
+        cand1 = legal1;
+    }
+
+    int outer = 0;
+    for (const auto& m1 : cand1) {
+        if (++outer > 24) break;
         ChessBoard b1 = applyMove(m1);
         auto legal2 = b1.generateLegalMoves();
         int inner = 0;
         for (const auto& m2 : legal2) {
-            if (++inner > 24) break;
+            // When requiring an exact 64/64 match, m2.from must be empty in observed and m2.to must hold b1.sideToMove.
+            if (minMatchedSquares >= 64) {
+                if (observed[m2.from] != Piece::Empty) continue;
+                if (pieceColor(observed[m2.to]) != b1.sideToMove) continue;
+            } else {
+                if (b1.squares[m2.from] == observed[m2.from] && b1.squares[m2.to] == observed[m2.to]) continue;
+            }
+            if (++inner > 32) break;
             ChessBoard b2 = b1.applyMove(m2);
             int sc = countMatches(b2.squares, observed);
             if (sc > best2Score) {
@@ -522,6 +540,33 @@ ChessBoard::DiffMatch ChessBoard::inferMovesFromObservedGrid(const std::array<Pi
 
     best.matchedSquares = sameCount;
     return best;
+}
+
+std::vector<ChessBoard::HangingPiece> ChessBoard::findHangingPieces() const {
+    std::vector<HangingPiece> out;
+    for (int sq = 0; sq < 64; ++sq) {
+        Piece p = squares[sq];
+        if (p == Piece::Empty) continue;
+        PieceType pt = pieceType(p);
+        if (pt == PieceType::King) continue;
+        Color owner = pieceColor(p);
+        Color enemy = opposite(owner);
+        auto atk = attackersOf(sq, enemy);
+        if (atk.empty()) continue;
+        auto def = attackersOf(sq, owner);
+        int myVal = pieceValueCp(pt);
+        int lowestAtkVal = 99999;
+        for (int asq : atk) {
+            int av = pieceValueCp(pieceType(squares[asq]));
+            if (av < lowestAtkVal) lowestAtkVal = av;
+        }
+        bool undef = def.empty();
+        bool winningTrade = (lowestAtkVal + 50 < myVal); // e.g., Queen/Rook attacked by Pawn/Minor
+        if (undef || winningTrade) {
+            out.push_back({sq, owner, undef});
+        }
+    }
+    return out;
 }
 
 int ChessBoard::materialScore(Color c) const {

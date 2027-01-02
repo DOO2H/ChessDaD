@@ -106,9 +106,9 @@
     static BOOL inCapture = NO;
     if (inCapture) return out;
 #ifdef __APPLE__
-    // Memory guard: refuse snapshot if process has < 48 MB available (prevents Jetsam kill in Chrome/Discord)
+    // Memory guard: refuse snapshot only under severe Jetsam pressure (< 32 MB available; 1x snapshot is ~1.5 MB).
     size_t avail = os_proc_available_memory();
-    if (avail > 0 && avail < (48u * 1024u * 1024u)) return out;
+    if (avail > 0 && avail < (32u * 1024u * 1024u)) return out;
 #endif
     @autoreleasepool {
     inCapture = YES;
@@ -119,15 +119,21 @@
     int H = (int)floor(sz.height);
     if (W < 64 || H < 64 || W > 2048 || H > 2048) return out;
 
-    // Render at 1.0x point scale into RGBA bitmap.
+    // Render at 1.0x point scale into RGBA bitmap; reuse renderer across identical frame dimensions.
     // Never fall back to [window.layer renderInContext:] — it crashes WKWebView / CAMetalLayer hosts.
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = 1.0;
-    fmt.opaque = YES;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(W, H) format:fmt];
+    static UIGraphicsImageRenderer *cachedRenderer = nil;
+    static int cachedW = 0, cachedH = 0;
+    if (!cachedRenderer || cachedW != W || cachedH != H) {
+        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = 1.0;
+        fmt.opaque = YES;
+        cachedRenderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(W, H) format:fmt];
+        cachedW = W;
+        cachedH = H;
+    }
 
     __block BOOL drewOK = NO;
-    UIImage *snapshot = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+    UIImage *snapshot = [cachedRenderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         (void)ctx;
         drewOK = [window drawViewHierarchyInRect:CGRectMake(0, 0, W, H) afterScreenUpdates:NO];
     }];

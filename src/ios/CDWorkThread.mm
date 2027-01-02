@@ -41,6 +41,10 @@ static void *CDWorkThreadMain(void *ctx) {
 }
 
 - (instancetype)initWithName:(NSString *)name stackSize:(size_t)stackSize {
+    return [self initWithName:name stackSize:stackSize qos:CDWorkQoSDefault];
+}
+
+- (instancetype)initWithName:(NSString *)name stackSize:(size_t)stackSize qos:(CDWorkQoS)qos {
     if ((self = [super init])) {
         _name = [name copy];
         _stackSize = stackSize;
@@ -49,10 +53,21 @@ static void *CDWorkThreadMain(void *ctx) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, stackSize);
+#ifdef __APPLE__
+        if (qos == CDWorkQoSPerformance) {
+            pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+        } else if (qos == CDWorkQoSBalanced) {
+            pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, -4);
+        } else {
+            pthread_attr_set_qos_class_np(&attr, QOS_CLASS_DEFAULT, 0);
+        }
+#else
+        (void)qos;
+#endif
         int rc = pthread_create(&_thread, &attr, CDWorkThreadMain, (__bridge void *)self);
         pthread_attr_destroy(&attr);
         if (rc != 0) CDLog(@"ERROR", @"pthread_create %@ failed rc=%d", _name, rc);
-        else CDLog(@"THREAD", @"Started %@ with stack %zu KB", _name, stackSize / 1024);
+        else CDLog(@"THREAD", @"Started %@ with stack %zu KB (qos=%ld)", _name, stackSize / 1024, (long)qos);
     }
     return self;
 }

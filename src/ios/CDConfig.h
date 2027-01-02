@@ -54,6 +54,12 @@ typedef NS_ENUM(NSInteger, CDHintSide) {
 @property (nonatomic, assign) BOOL showEvalBar;
 @property (nonatomic, assign) BOOL showPVPreview;
 @property (nonatomic, assign) BOOL showExplanationPanel;
+@property (nonatomic, assign) BOOL showThreatArrow;
+@property (nonatomic, assign) BOOL showHangingPieces;
+@property (nonatomic, assign) BOOL showMoveQuality;
+@property (nonatomic, assign) BOOL smartFadeOnTouch;
+@property (nonatomic, assign) BOOL ponderOnOpponentTurn;
+@property (nonatomic, assign) CGFloat arrowOpacity;
 @property (nonatomic, assign) CDBlunderSensitivity blunderSensitivity;
 @property (nonatomic, assign) CDArrowStyle arrowStyle;
 @property (nonatomic, assign) CDThemeStyle theme;
